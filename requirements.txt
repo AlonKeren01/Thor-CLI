@@ -1,0 +1,2 @@
+# Python 3.12 or newer. Milestone 1 uses only the Python standard library.
+# Docker Desktop (Linux containers) is required only for running generated code.
