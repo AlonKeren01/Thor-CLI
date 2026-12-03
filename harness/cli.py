@@ -8,6 +8,7 @@ import sys
 from urllib.request import getproxies
 
 from . import __version__
+from .config import load_local_env
 from .errors import ThorError
 from .openrouter import OpenRouterClient
 from .runner import IMAGE, run_program
@@ -37,7 +38,7 @@ def parser() -> argparse.ArgumentParser:
     for command in (chat, run):
         command.add_argument("--workspace", required=True, help="Existing demo folder, separate from the harness.")
         command.add_argument("--file", default="app.py", help="Top-level Python filename (default: app.py).")
-    chat.add_argument("--model", default=os.environ.get("OPENROUTER_MODEL"), help="OpenRouter model ID; otherwise use OPENROUTER_MODEL or prompt.")
+    chat.add_argument("--model", help="OpenRouter model ID; otherwise use OPENROUTER_MODEL from the environment or local .env, or prompt.")
     chat.add_argument("--request", help="Make one request and exit; omit for an interactive session.")
     chat.add_argument("--max-calls", type=positive_int, default=5, help="Model calls per session (default: 5); no automatic retries.")
     chat.add_argument("--max-tokens", type=positive_int, default=4096, help="Maximum output tokens per call (default: 4096).")
@@ -50,7 +51,7 @@ def parser() -> argparse.ArgumentParser:
 def doctor(args: argparse.Namespace) -> int:
     api_key = os.environ.get("OPENROUTER_API_KEY", "")
     if not api_key.strip():
-        raise ThorError("OPENROUTER_API_KEY is missing in this terminal. Set it here, then run doctor again.")
+        raise ThorError("OPENROUTER_API_KEY is missing in this terminal and the local .env file. Set it locally, then run doctor again.")
     print("API key: configured (value hidden)")
     client = OpenRouterClient(api_key, "openrouter/free", timeout=args.timeout)
     standard_format = re.fullmatch(r"sk-or-v1-[0-9a-f]{64}", client.api_key)
@@ -74,10 +75,10 @@ def doctor(args: argparse.Namespace) -> int:
 
 
 def chat(args: argparse.Namespace, workspace: Workspace) -> int:
-    model = args.model
+    model = args.model or os.environ.get("OPENROUTER_MODEL")
     if not model:
         if not sys.stdin.isatty():
-            raise ThorError("Provide --model or set OPENROUTER_MODEL.")
+            raise ThorError("Provide --model or set OPENROUTER_MODEL in the environment or local .env.")
         model = input("OpenRouter model ID: ").strip()
     client = OpenRouterClient(os.environ.get("OPENROUTER_API_KEY", ""), model, args.max_tokens, args.timeout)
     session = Session(workspace, client, args.max_calls)
@@ -127,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     print(f"Thor CLI {__version__}")
     try:
+        if args.command in ("chat", "doctor"):
+            load_local_env()
         if args.command == "doctor":
             return doctor(args)
         workspace = Workspace(args.workspace, args.file)

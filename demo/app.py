@@ -1,7 +1,8 @@
-"""Minimal runnable program that prints the result of 22 + 11."""
+"""Add or multiply two command-line integers, defaulting to 22 + 11."""
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 LEFT_OPERAND = 22
@@ -13,10 +14,29 @@ def compute_result(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:
     return left + right
 
 
+def compute_product(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:
+    """Return the product of the two operands."""
+    return left * right
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Print the result of 22 + 11 and return a process exit code."""
-    del argv  # No command-line options are accepted.
-    print(compute_result())
+    """Print the result and return a process exit code."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--multiply",
+        action="store_true",
+        help="multiply the operands instead of adding them",
+    )
+    parser.add_argument("operands", metavar="N", nargs="*", type=int)
+    args = parser.parse_args(argv)
+    if len(args.operands) not in (0, 2):
+        parser.error("provide exactly two integers or no arguments")
+    left, right = args.operands or (LEFT_OPERAND, RIGHT_OPERAND)
+    if args.multiply:
+        result = compute_product(left, right)
+    else:
+        result = compute_result(left, right)
+    print(result)
     return 0
 
 

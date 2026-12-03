@@ -233,6 +233,11 @@ class OpenRouterTests(unittest.TestCase):
 
 
 class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        loader = patch("harness.cli.load_local_env")
+        loader.start()
+        self.addCleanup(loader.stop)
+
     @patch.dict(os.environ, {"OPENROUTER_API_KEY": ""})
     @patch("harness.openrouter.urlopen")
     def test_missing_key_is_reported_without_a_network_call(self, send):
@@ -311,6 +316,9 @@ class DoctorTests(unittest.TestCase):
 
 class SessionAndCliTests(unittest.TestCase):
     def setUp(self):
+        loader = patch("harness.cli.load_local_env")
+        loader.start()
+        self.addCleanup(loader.stop)
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.workspace = Workspace(self.folder.name)

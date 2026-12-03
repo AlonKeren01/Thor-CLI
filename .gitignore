@@ -42,5 +42,8 @@ Thumbs.db
 /output/
 *.log
 
+# Local working files
+/.local/
+
 # Local course reference document
 /Assignment 2 Advanced Systems Development Using AI 2026-2027.pdf
