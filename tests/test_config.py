@@ -75,7 +75,7 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 send.return_value = BytesIO(json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "print(33)"}}]}).encode())
                 with redirect_stdout(StringIO()):
-                    status = main(["chat", "--workspace", self.folder.name, "--request", "Print 33", *supplied])
+                    status = main(["chat", "--workspace", self.folder.name, "--request", "Print 33", "--edit-mode", "whole", *supplied])
                 self.assertEqual(status, 0)
                 self.assertEqual(json.loads(send.call_args.args[0].data)["model"], expected)
 

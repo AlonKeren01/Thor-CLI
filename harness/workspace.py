@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 from .errors import ThorError
+from .patches import patched_source
 
 MAX_SOURCE_BYTES = 128 * 1024
 
@@ -61,7 +62,15 @@ class Workspace:
             with tempfile.NamedTemporaryFile(dir=self.root, suffix=".tmp", delete=False) as output:
                 temporary = Path(output.name)
                 output.write(data)
+            if self.read() != expected:
+                raise ThorError("Source changed during generation; file unchanged by Thor.")
             os.replace(temporary, self.path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def apply_diff(self, patch: str, expected: bytes) -> None:
+        if self.read() != expected:
+            raise ThorError("Source changed since the model read it; file unchanged by Thor.")
+        candidate = patched_source(self.filename, expected, patch)
+        self.replace(candidate, expected)

@@ -2,11 +2,11 @@
 
 Thor CLI is a Python coding harness being built for Exercise 1 of Assignment 2 in Advanced Systems Development Using AI, 2026-2027 course.
 
-The CLI lets a developer select an OpenRouter model, describe a change, and generate or replace one complete Python source file. A separate command runs that file in a disposable Docker container.
+The CLI lets a developer select an OpenRouter model, generate a Python file, and preview unified diffs for follow-up changes. A separate command runs the program in a disposable Docker container. A comparison command measures complete-file and diff edits from identical starting copies.
 
 ## Project status
 
-Milestone 1 harness code is implemented and has offline tests. The included single-file demo adds two integer command-line arguments, defaulting to `22 + 11` when no arguments are supplied, and supports `--multiply`. The whole-file multiplication follow-up and its default and custom inputs have been verified by the user through Thor. Diffs, native tools, automatic unit-test repair, search, tracing, and model comparisons belong to later milestones.
+Milestone 1 is preserved at commit `f09e9c1`. Milestone 2 adds diff previews, source-version checks, atomic patch application, and a controlled whole-file versus diff experiment. The included calculator supports mutually exclusive `--multiply` and `--subtract` flags, with addition as the default. Native model tool calls, automatic unit-test repair, search, tracing, and comparisons between model families belong to later milestones.
 
 ## Repository layout
 
@@ -20,7 +20,7 @@ The demo folder contains `app.py`. Model context includes only the selected Pyth
 
 ## Setup
 
-Use Python 3.12 or newer. Milestone 1 uses only the standard library, so no package installation is needed; `requirements.txt` records this. Docker Desktop with Linux containers is required for running generated programs.
+Use Python 3.12 or newer. The harness uses only the standard library, so no package installation is needed; `requirements.txt` records this. Install Git for unified-diff validation and Docker Desktop with Linux containers for running generated programs.
 
 Thor automatically loads `OPENROUTER_API_KEY` and the optional `OPENROUTER_MODEL` from `.env` in the repository root. Create your local file from the template if it does not exist:
 
@@ -59,7 +59,7 @@ python -m harness --help
 python -m harness chat --workspace demo
 ```
 
-Enter a request at `thor>`. Enter follow-up requests in the same session, or type `/exit` to leave. Each request sends the current file and asks for the complete updated source. The default target is `demo/app.py`; use `--file calculator.py` to select another top-level Python filename.
+Enter a request at `thor>`. Enter follow-up requests in the same session, or type `/exit` to leave. New files use complete source responses. For an existing file, Thor requests a unified diff, displays it, and asks before applying it. The default target is `demo/app.py`; use `--file calculator.py` to select another top-level Python filename.
 
 The `OpenRouter model ID:` prompt expects an ID such as `particle-ai/particle-1:free`. Once Thor displays the selected model and shows `thor>`, enter a coding request such as `Write a program that prints the result of 1+22`. Thor generates a Python program; use the separate `run` command to execute it.
 
@@ -69,7 +69,7 @@ For one request with an explicit model, replace `provider/model-id` with your se
 python -m harness chat --workspace demo --model provider/model-id --request "Write a Python CLI that prints Hello, Thor!"
 ```
 
-Thor automatically saves syntactically valid, complete replies using an atomic replacement. Invalid syntax, incomplete model responses, and changes to the file during generation prevent the save. Syntax validation does not establish that the program behaves correctly. Source files are limited to 128 KiB and requests to 16 KiB.
+Use `--edit-mode whole` to reproduce complete-file editing. With the default `--edit-mode diff`, use `--yes` only when you want automatic approval after the preview. Git validates the entire patch against a temporary source copy; only a successful result with valid Python syntax is atomically saved. Edits to the source during generation or preview prevent the save. Invalid patches leave the source unchanged. Syntax validation does not establish that the program behaves correctly. Source files are limited to 128 KiB and requests to 16 KiB.
 
 The default session limit is five model calls, with no automatic retries. Use `--max-calls`, `--max-tokens`, and `--timeout` to control calls, output tokens, and API timeout. Thor displays the selected model, limits, call count, stop reason, and per-successful-edit measurements; missing token or cost values appear as unavailable. Failed API attempts count toward the call limit.
 
@@ -86,7 +86,48 @@ python -m harness run --workspace demo --timeout 20
 
 The included demo should print `33`. The `run` command passes everything after `--` to the program; for example, append `-- 7 5` to print `12`. It copies only the selected source file into a temporary directory and mounts that copy read-only inside a disposable container. The container has no network access, receives no host environment variables, runs as an unprivileged user, and has resource limits. Thor prints the output and exit status, enforces the displayed timeout, and removes the container. It never falls back to running generated code directly on the host.
 
+The calculator also supports multiplication and subtraction:
+
+```powershell
+python -m harness run --workspace demo -- 9 4 --multiply
+# 36
+python -m harness run --workspace demo -- 9 4 --subtract
+# 5
+```
+
+Omitting the operation flag keeps addition as the default. Supplying both operation flags is rejected with an error.
+
 Milestone 1 supports standard-library programs with command-line arguments; additional data files, packages, and interactive input are not supported by this runner. This command runs the program; the automatic unit-test tool will be added in milestone 4.
+
+## Apply a saved patch
+
+The base hash identifies the source version the patch was prepared against. Supply that hash rather than a hash of a subsequently changed file:
+
+```powershell
+python -m harness apply-patch --workspace demo --patch change.diff --base-sha256 YOUR_BASE_SHA256
+```
+
+Thor displays the patch and asks for approval. An incorrect hash, mismatched hunk, unexpected path, multi-file patch, mode change, or invalid Python result rejects the edit without modifying the source. Milestone 2 supports text edits to the selected existing source file.
+
+## Compare complete-file and diff edits
+
+Prepare a Python baseline from before the requested change and a JSON case file. Each case specifies arguments, exact expected output, and an optional exit status:
+
+```json
+[
+  {"args": ["9", "4", "--subtract"], "stdout": "5\n", "exit_code": 0}
+]
+```
+
+Use the same fixed model ID for both modes. Supply actual paths and replace the model placeholder:
+
+```powershell
+python -m harness compare --baseline baseline.py --cases cases.json --request "Add a --subtract flag while preserving addition and multiplication" --model provider/model-id --output output/comparison-01
+```
+
+The output directory must be new. It contains separate `whole/` and `diff/` workspaces and `report.json`; the baseline and current demo are left untouched. The same source bytes, developer request, cases, model ID, and call limit are used in both modes. A model-selection router such as `openrouter/free` is rejected for this experiment.
+
+The table reports edit application, behavior-test results, calls, total output tokens, reported cost, edit time, and total time including isolated checks. Edit time includes all configured retries and patch approval; `--attempts` defaults to one call per mode and supports at most three. Missing measurements are unavailable. A patch that never applies is a failed edit, with tests marked not run. Test startup failures or timeouts are unverified. `--yes` still displays the diff but skips interactive confirmation.
 
 ## Test the harness
 
@@ -94,7 +135,7 @@ Milestone 1 supports standard-library programs with command-line arguments; addi
 python -m unittest discover -s tests -v
 ```
 
-These tests simulate OpenRouter responses and Docker calls. They check generation, follow-up context, call limits, file preservation, path boundaries, API failures, and container configuration without spending API credits. They are separate from the generated demo's unit tests, which will be added later.
+These tests simulate OpenRouter responses and Docker calls while using real Git patch validation. They cover generation, follow-up context, approvals, stale files, invalid and partial patches, path boundaries, API failures, comparison measurements, and container configuration without spending API credits. They are separate from the generated demo's unit tests, which will be added later.
 
 With Docker running and the image downloaded, explicitly run the integration checks:
 

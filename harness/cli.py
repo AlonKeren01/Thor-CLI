@@ -1,7 +1,9 @@
 """Terminal entry points for generating and running a milestone 1 demo."""
 
 import argparse
+import hashlib
 import os
+from pathlib import Path
 import re
 import shlex
 import sys
@@ -9,6 +11,7 @@ from urllib.request import getproxies
 
 from . import __version__
 from .config import load_local_env
+from .comparison import compare_edits, load_cases, print_comparison
 from .errors import ThorError
 from .openrouter import OpenRouterClient
 from .runner import IMAGE, run_program
@@ -27,15 +30,17 @@ def positive_int(value: str) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(prog="python -m harness", description="Thor CLI: generate and revise one Python file using OpenRouter.")
+    result = argparse.ArgumentParser(prog="python -m harness", description="Thor CLI: generate Python files and preview safe unified-diff edits.")
     result.add_argument("--version", action="version", version=f"Thor CLI {__version__}")
     commands = result.add_subparsers(dest="command", required=True)
-    chat = commands.add_parser("chat", help="Generate a complete file and make follow-up requests.")
+    chat = commands.add_parser("chat", help="Generate a Python file or preview a follow-up diff.")
     run = commands.add_parser("run", help="Run the generated file in an isolated Docker container.")
     doctor = commands.add_parser("doctor", help="Check the API key without an inference call or displaying the key.")
+    apply = commands.add_parser("apply-patch", help="Preview and validate a saved patch against a known source version.")
+    compare = commands.add_parser("compare", help="Compare whole-file and diff edits from identical baseline copies.")
     doctor.add_argument("--timeout", type=positive_int, default=20, help="Key-check timeout in seconds (default: 20).")
     doctor.add_argument("--network", action="store_true", help="Also check proxy presence and the public API without sending the key.")
-    for command in (chat, run):
+    for command in (chat, run, apply):
         command.add_argument("--workspace", required=True, help="Existing demo folder, separate from the harness.")
         command.add_argument("--file", default="app.py", help="Top-level Python filename (default: app.py).")
     chat.add_argument("--model", help="OpenRouter model ID; otherwise use OPENROUTER_MODEL from the environment or local .env, or prompt.")
@@ -43,9 +48,37 @@ def parser() -> argparse.ArgumentParser:
     chat.add_argument("--max-calls", type=positive_int, default=5, help="Model calls per session (default: 5); no automatic retries.")
     chat.add_argument("--max-tokens", type=positive_int, default=4096, help="Maximum output tokens per call (default: 4096).")
     chat.add_argument("--timeout", type=positive_int, default=60, help="API request timeout in seconds (default: 60).")
+    chat.add_argument("--edit-mode", choices=("diff", "whole"), default="diff", help="Existing-file edits use diffs by default; new files use complete source.")
+    chat.add_argument("--yes", action="store_true", help="Apply previewed diffs without an interactive confirmation.")
+    apply.add_argument("--patch", required=True, type=Path, help="UTF-8 unified-diff file.")
+    apply.add_argument("--base-sha256", required=True, help="SHA-256 of the source version the patch was made against.")
+    apply.add_argument("--yes", action="store_true", help="Apply after displaying the preview without confirmation.")
+    compare.add_argument("--baseline", required=True, type=Path, help="Existing Python source used for both starting copies.")
+    compare.add_argument("--file", default="app.py", help="Filename inside each comparison workspace.")
+    compare.add_argument("--cases", required=True, type=Path, help="JSON cases with args, stdout, and optional exit_code.")
+    compare.add_argument("--request", required=True, help="The same developer request for both edit modes.")
+    compare.add_argument("--model", required=True, help="Fixed OpenRouter model ID for both modes.")
+    compare.add_argument("--output", required=True, type=Path, help="Fresh directory for both workspaces and report.json.")
+    compare.add_argument("--attempts", type=int, choices=(1, 2, 3), default=1, help="Call limit per mode, including retries (default: 1).")
+    compare.add_argument("--max-tokens", type=positive_int, default=4096)
+    compare.add_argument("--timeout", type=positive_int, default=60, help="API timeout in seconds.")
+    compare.add_argument("--test-timeout", type=positive_int, default=20, help="Timeout per isolated program check.")
+    compare.add_argument("--yes", action="store_true", help="Apply the displayed comparison diff without confirmation.")
     run.add_argument("--timeout", type=positive_int, default=20, help="Program timeout in seconds (default: 20).")
     run.add_argument("arguments", nargs=argparse.REMAINDER, help="Program arguments after --.")
     return result
+
+
+def preview_patch(patch: str, automatic: bool = False) -> bool:
+    print("Proposed unified diff:")
+    print(patch, end="" if patch.endswith("\n") else "\n")
+    if automatic:
+        print("Approval: automatic (--yes)")
+        return True
+    try:
+        return input("Apply this patch? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def doctor(args: argparse.Namespace) -> int:
@@ -81,10 +114,11 @@ def chat(args: argparse.Namespace, workspace: Workspace) -> int:
             raise ThorError("Provide --model or set OPENROUTER_MODEL in the environment or local .env.")
         model = input("OpenRouter model ID: ").strip()
     client = OpenRouterClient(os.environ.get("OPENROUTER_API_KEY", ""), model, args.max_tokens, args.timeout)
-    session = Session(workspace, client, args.max_calls)
+    session = Session(workspace, client, args.max_calls, edit_mode=args.edit_mode,
+                      approve=lambda patch: preview_patch(patch, args.yes))
     print(f"Model: {client.model}")
     print(f"Model-call limit: {session.max_calls}; max output tokens: {args.max_tokens}; API timeout: {args.timeout}s")
-    print("Edits replace the whole file automatically after syntax and stale-file checks.")
+    print(f"Edit mode: {args.edit_mode}; new files use complete source. Syntax and source-version checks are enforced.")
     if args.request is None:
         print("Enter a request. Type /exit to stop. Run the program separately with python -m harness run.")
     reason = "user exited"
@@ -109,7 +143,7 @@ def chat(args: argparse.Namespace, workspace: Workspace) -> int:
                 raise
             tokens = completion.output_tokens if completion.output_tokens is not None else "unavailable"
             cost = f"${completion.cost:.6f}" if completion.cost is not None else "unavailable"
-            print(f"Saved: {workspace.path} (complete file; syntax checked; behavior unverified)")
+            print(f"Saved: {workspace.path} ({session.last_mode} edit; syntax checked; behavior unverified)")
             print(f"Response model: {completion.model}; output tokens: {tokens}; reported cost: {cost}; elapsed: {elapsed:.2f}s")
             if args.request is not None:
                 reason = "single request completed"
@@ -128,14 +162,40 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     print(f"Thor CLI {__version__}")
     try:
-        if args.command in ("chat", "doctor"):
+        if args.command in ("chat", "doctor", "compare"):
             load_local_env()
         if args.command == "doctor":
             return doctor(args)
+        if args.command == "compare":
+            if args.model in ("openrouter/free", "openrouter/auto"):
+                raise ThorError("Comparison requires a fixed model ID.")
+            print(f"Model-call limit: {args.attempts} per mode; {2 * args.attempts} total")
+            report = compare_edits(
+                args.baseline, args.file, args.request, load_cases(args.cases), args.output,
+                lambda: OpenRouterClient(os.environ.get("OPENROUTER_API_KEY", ""), args.model, args.max_tokens, args.timeout),
+                lambda patch: preview_patch(patch, args.yes), args.attempts, args.test_timeout,
+            )
+            print_comparison(report)
+            print(f"Results: {args.output.resolve() / 'report.json'}")
+            passed = all(row["edit_applied"] and row["test_result"] == "PASS" for row in report["rows"])
+            return 0 if passed and report.get("same_response_model") is not False else 1
         workspace = Workspace(args.workspace, args.file)
         print(f"Workspace: {workspace.root}; source: {workspace.filename}")
         if args.command == "chat":
             return chat(args, workspace)
+        if args.command == "apply-patch":
+            before = workspace.read()
+            if before is None or hashlib.sha256(before).hexdigest() != args.base_sha256.lower():
+                raise ThorError("Source does not match the supplied base SHA-256; file unchanged.")
+            try:
+                patch = args.patch.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                raise ThorError("Patch file must use UTF-8 encoding; file unchanged.") from None
+            if not preview_patch(patch, args.yes):
+                raise ThorError("Patch declined; file unchanged.")
+            workspace.apply_diff(patch, before)
+            print("Patch applied atomically; syntax checked; behavior unverified.")
+            return 0
         arguments = args.arguments
         if arguments[:1] == ["--"]:
             arguments = arguments[1:]

@@ -1,4 +1,4 @@
-"""Add or multiply two command-line integers, defaulting to 22 + 11."""
+"""Add, subtract, or multiply two integers, defaulting to 22 + 11."""
 
 from __future__ import annotations
 
@@ -19,13 +19,24 @@ def compute_product(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int
     return left * right
 
 
+def compute_difference(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:
+    """Return the first operand minus the second."""
+    return left - right
+
+
 def main(argv: list[str] | None = None) -> int:
     """Print the result and return a process exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument(
         "--multiply",
         action="store_true",
         help="multiply the operands instead of adding them",
+    )
+    operation.add_argument(
+        "--subtract",
+        action="store_true",
+        help="subtract the second operand from the first",
     )
     parser.add_argument("operands", metavar="N", nargs="*", type=int)
     args = parser.parse_args(argv)
@@ -34,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     left, right = args.operands or (LEFT_OPERAND, RIGHT_OPERAND)
     if args.multiply:
         result = compute_product(left, right)
+    elif args.subtract:
+        result = compute_difference(left, right)
     else:
         result = compute_result(left, right)
     print(result)

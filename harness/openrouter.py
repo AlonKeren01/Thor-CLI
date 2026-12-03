@@ -7,6 +7,7 @@ import socket
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from . import __version__
 from .errors import ThorError
 
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -23,6 +24,13 @@ class Completion:
     cost: float | None
 
 
+@dataclass(frozen=True)
+class AttemptUsage:
+    output_tokens: int | None
+    cost: float | None
+    model: str | None
+
+
 class OpenRouterClient:
     def __init__(self, api_key: str, model: str, max_tokens: int = 4096, timeout: float = 60):
         if not api_key.strip():
@@ -37,20 +45,33 @@ class OpenRouterClient:
         self.model = model.strip()
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.usage: list[AttemptUsage] = []
 
     def complete(self, messages: list[dict[str, str]]) -> Completion:
-        data = self._request_json(ENDPOINT, {
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": self.max_tokens,
-            "stream": False,
-        })
+        data = None
+        try:
+            data = self._request_json(ENDPOINT, {
+                "model": self.model,
+                "messages": messages,
+                "max_tokens": self.max_tokens,
+                "stream": False,
+            })
+        finally:
+            usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+            if not isinstance(usage, dict):
+                usage = {}
+            tokens, cost = usage.get("completion_tokens"), usage.get("cost")
+            self.usage.append(AttemptUsage(
+                tokens if type(tokens) is int else None,
+                cost if type(cost) in (int, float) else None,
+                data.get("model") if isinstance(data, dict) else None,
+            ))
         try:
             if not isinstance(data, dict) or data.get("error"):
                 raise ValueError
             choice = data["choices"][0]
             if choice.get("error") or choice.get("finish_reason") != "stop":
-                raise ThorError("Model did not finish a complete file; file unchanged. Check the output-token limit or choose another model.")
+                raise ThorError("Model did not finish a complete file or patch; file unchanged. Check the output-token limit or choose another model.")
             code = choice["message"]["content"]
             if not isinstance(code, str) or not code.strip():
                 raise ValueError
@@ -87,7 +108,7 @@ class OpenRouterClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "Thor-CLI/0.1.0",
+            "User-Agent": f"Thor-CLI/{__version__}",
             "X-OpenRouter-Title": "Thor CLI",
         }
         if authenticated:
@@ -180,8 +201,8 @@ class OpenRouterClient:
 
     @staticmethod
     def _source(content: str) -> str:
-        source = content.strip()
-        lines = source.splitlines()
-        if lines[0].lower() in ("```python", "```py", "```") and lines[-1] == "```":
-            source = "\n".join(lines[1:-1])
-        return source + "\n"
+        source = content.strip("\r\n")
+        lines = source.splitlines(keepends=True)
+        if lines[0].strip().lower() in ("```python", "```py", "```diff", "```patch", "```") and lines[-1].strip() == "```":
+            source = "".join(lines[1:-1])
+        return source if source.endswith("\n") else source + "\n"
