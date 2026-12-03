@@ -10,12 +10,14 @@ import sys
 from urllib.request import getproxies
 
 from . import __version__
+from .agent import ToolAgent
 from .config import load_local_env
 from .comparison import compare_edits, load_cases, print_comparison
 from .errors import ThorError
 from .openrouter import OpenRouterClient
 from .runner import IMAGE, run_program
 from .session import Session
+from .tracing import TraceRecorder
 from .workspace import Workspace
 
 
@@ -34,13 +36,14 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--version", action="version", version=f"Thor CLI {__version__}")
     commands = result.add_subparsers(dest="command", required=True)
     chat = commands.add_parser("chat", help="Generate a Python file or preview a follow-up diff.")
+    agent = commands.add_parser("agent", help="Let the model use native read_file and apply_diff tools.")
     run = commands.add_parser("run", help="Run the generated file in an isolated Docker container.")
     doctor = commands.add_parser("doctor", help="Check the API key without an inference call or displaying the key.")
     apply = commands.add_parser("apply-patch", help="Preview and validate a saved patch against a known source version.")
     compare = commands.add_parser("compare", help="Compare whole-file and diff edits from identical baseline copies.")
     doctor.add_argument("--timeout", type=positive_int, default=20, help="Key-check timeout in seconds (default: 20).")
     doctor.add_argument("--network", action="store_true", help="Also check proxy presence and the public API without sending the key.")
-    for command in (chat, run, apply):
+    for command in (chat, run, apply, agent):
         command.add_argument("--workspace", required=True, help="Existing demo folder, separate from the harness.")
         command.add_argument("--file", default="app.py", help="Top-level Python filename (default: app.py).")
     chat.add_argument("--model", help="OpenRouter model ID; otherwise use OPENROUTER_MODEL from the environment or local .env, or prompt.")
@@ -50,6 +53,14 @@ def parser() -> argparse.ArgumentParser:
     chat.add_argument("--timeout", type=positive_int, default=60, help="API request timeout in seconds (default: 60).")
     chat.add_argument("--edit-mode", choices=("diff", "whole"), default="diff", help="Existing-file edits use diffs by default; new files use complete source.")
     chat.add_argument("--yes", action="store_true", help="Apply previewed diffs without an interactive confirmation.")
+    agent.add_argument("--model", help="Tool-capable model ID, or OPENROUTER_MODEL from local settings.")
+    agent.add_argument("--request", required=True, help="Developer request; the model chooses which tools to call.")
+    agent.add_argument("--max-calls", type=positive_int, default=5, help="Maximum model requests including failures (default: 5).")
+    agent.add_argument("--max-tokens", type=positive_int, default=4096)
+    agent.add_argument("--timeout", type=positive_int, default=60, help="API timeout in seconds.")
+    agent.add_argument("--yes", action="store_true", help="Apply tool-requested patches after displaying the preview without confirmation.")
+    agent.add_argument("--trace-dir", type=Path, default=Path(__file__).resolve().parent.parent / ".local" / "traces")
+    agent.add_argument("--no-respan", action="store_true", help="Keep the redacted local trace but do not export it to Respan.")
     apply.add_argument("--patch", required=True, type=Path, help="UTF-8 unified-diff file.")
     apply.add_argument("--base-sha256", required=True, help="SHA-256 of the source version the patch was made against.")
     apply.add_argument("--yes", action="store_true", help="Apply after displaying the preview without confirmation.")
@@ -158,11 +169,61 @@ def chat(args: argparse.Namespace, workspace: Workspace) -> int:
         print(f"Model calls: {session.calls}/{session.max_calls}; stopped: {reason}")
 
 
+def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
+    model = args.model or os.environ.get("OPENROUTER_MODEL")
+    if not model:
+        raise ThorError("Select a tool-capable model with --model or OPENROUTER_MODEL.")
+    client = OpenRouterClient(os.environ.get("OPENROUTER_API_KEY", ""), model, args.max_tokens, args.timeout)
+    respan_key = os.environ.get("RESPAN_API_KEY", "").strip()
+    if respan_key and (not respan_key.isascii() or any(char.isspace() for char in respan_key) or "\x00" in respan_key):
+        raise ThorError("RESPAN_API_KEY contains invalid characters; check it locally.")
+    tracer = TraceRecorder((client.api_key, respan_key))
+    print(f"Model: {model}; native tools: read_file, apply_diff")
+    print(f"Model-call limit: {args.max_calls}; API timeout: {args.timeout}s; max output tokens: {args.max_tokens}")
+    print("Patch approval: " + ("automatic after preview (--yes)" if args.yes else "interactive"))
+
+    def notify(name, identifier, result):
+        status = "OK" if result["ok"] else "ERROR"
+        print(tracer.redact(f"Tool: {name}; call ID: {identifier}; result: {status}"))
+        if not result["ok"]:
+            print(tracer.redact(result["error"]))
+
+    agent = ToolAgent(workspace, client, lambda patch: preview_patch(patch, args.yes),
+                      tracer, args.max_calls, notify)
+    result = agent.run(args.request)
+    if result.final_text:
+        print("Model response:")
+        print(tracer.redact(result.final_text))
+    if result.error:
+        print(f"Run error: {tracer.redact(result.error)}")
+    print(f"Model calls: {result.model_calls}/{args.max_calls}; tool results: {result.tool_calls}; stopped: {result.stop_reason}")
+    print(f"Edits applied: {result.edits_applied}; behavior verification: not run (test tool belongs to milestone 4).")
+    usage = client.usage
+    tokens = sum(item.output_tokens for item in usage) if usage and all(item.output_tokens is not None for item in usage) else "unavailable"
+    cost = sum(item.cost for item in usage) if usage and all(item.cost is not None for item in usage) else None
+    print(f"Total output tokens: {tokens}; reported cost: " + (f"${cost:.6f}" if cost is not None else "unavailable"))
+    trace_file = tracer.save(args.trace_dir)
+    print(f"Trace ID: {tracer.trace_id}; local trace: {trace_file}")
+    trace_failed = False
+    if respan_key and not args.no_respan and result.stop_reason != "interrupted by user":
+        try:
+            tracer.export(respan_key)
+            print("Respan: trace export accepted. Open Respan Logs and find this trace ID.")
+        except ThorError as error:
+            trace_failed = True
+            print(str(error))
+    else:
+        print("Respan: not exported; local trace preserved.")
+    if result.stop_reason == "interrupted by user":
+        return 130
+    return 0 if result.stop_reason == "model finished" and not trace_failed else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     print(f"Thor CLI {__version__}")
     try:
-        if args.command in ("chat", "doctor", "compare"):
+        if args.command in ("chat", "doctor", "compare", "agent"):
             load_local_env()
         if args.command == "doctor":
             return doctor(args)
@@ -183,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Workspace: {workspace.root}; source: {workspace.filename}")
         if args.command == "chat":
             return chat(args, workspace)
+        if args.command == "agent":
+            return agent_run(args, workspace)
         if args.command == "apply-patch":
             before = workspace.read()
             if before is None or hashlib.sha256(before).hexdigest() != args.base_sha256.lower():

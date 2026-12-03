@@ -2,11 +2,11 @@
 
 Thor CLI is a Python coding harness being built for Exercise 1 of Assignment 2 in Advanced Systems Development Using AI, 2026-2027 course.
 
-The CLI lets a developer select an OpenRouter model, generate a Python file, and preview unified diffs for follow-up changes. A separate command runs the program in a disposable Docker container. A comparison command measures complete-file and diff edits from identical starting copies.
+The CLI lets a developer select an OpenRouter model, generate a Python file, and preview unified diffs for follow-up changes. Agent mode lets the model request native file-reading and patching tools. A separate command runs the program in Docker, and a comparison command measures complete-file and diff edits from identical starting copies.
 
 ## Project status
 
-Milestone 1 is preserved at commit `f09e9c1`. Milestone 2 adds diff previews, source-version checks, atomic patch application, and a controlled whole-file versus diff experiment. The included calculator supports mutually exclusive `--multiply` and `--subtract` flags, with addition as the default. Native model tool calls, automatic unit-test repair, search, tracing, and comparisons between model families belong to later milestones.
+Milestone 1 is preserved at commit `f09e9c1` and milestone 2 at `8358c00`. Milestone 3 adds a native model/tool loop and redacted Respan tracing. A live Mistral Small run verified file reading, patch-error feedback, the three-call limit, and accepted Respan export. Its two malformed patches were rejected and the source stayed unchanged; successful patch application is covered by offline tests. Dashboard visibility still needs checking in Respan. The calculator supports mutually exclusive `--multiply` and `--subtract` flags, with addition as the default. Automatic unit-test repair, search, and comparisons between model families belong to later milestones.
 
 ## Repository layout
 
@@ -22,13 +22,15 @@ The demo folder contains `app.py`. Model context includes only the selected Pyth
 
 Use Python 3.12 or newer. The harness uses only the standard library, so no package installation is needed; `requirements.txt` records this. Install Git for unified-diff validation and Docker Desktop with Linux containers for running generated programs.
 
-Thor automatically loads `OPENROUTER_API_KEY` and the optional `OPENROUTER_MODEL` from `.env` in the repository root. Create your local file from the template if it does not exist:
+Thor automatically loads `OPENROUTER_API_KEY`, the optional `OPENROUTER_MODEL`, and `RESPAN_API_KEY` from `.env` in the repository root. Create your local file from the template if it does not exist:
 
 ```powershell
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 Open `.env` locally and put your course key after `OPENROUTER_API_KEY=`. Optionally set a default model after `OPENROUTER_MODEL=`. Keep `.env.example` empty; `.env` is ignored by Git and stays outside the demo workspace. The supported format is one literal `KEY=value` per line, with optional matching quotes and full-line `#` comments. Shell expressions and variable references are not expanded.
+
+For agent traces, create a separate Respan account using its free option, create an API key, and put it after `RESPAN_API_KEY=` in your local `.env`. Model requests go directly to OpenRouter using the course key. The separate Respan key authenticates trace export to Respan's documented OTLP/HTTP JSON endpoint; no Respan SDK installation is required. Credentials are excluded from recorded trace content.
 
 Terminal environment variables take precedence over `.env`, and `--model` takes precedence over both. You can also enter the key for the current terminal session without displaying it:
 
@@ -99,6 +101,24 @@ Omitting the operation flag keeps addition as the default. Supplying both operat
 
 Milestone 1 supports standard-library programs with command-line arguments; additional data files, packages, and interactive input are not supported by this runner. This command runs the program; the automatic unit-test tool will be added in milestone 4.
 
+## Let the model use tools
+
+Select a model that supports native tool calls, then run agent mode:
+
+```powershell
+python -m harness agent --workspace demo --model provider/model-id --max-calls 5 --request "Read app.py and describe its supported arithmetic operations. Do not edit it."
+```
+
+Only the request, selected filename, instructions, and tool definitions are sent initially. The model requests file contents using `read_file` and proposes edits using `apply_diff`. Each result is returned with the matching `tool_call_id`. Tool errors are returned as structured results so the model can correct its request within the remaining call budget.
+
+Both tools accept only top-level Python files within the selected workspace and reject links and paths outside it. A patch requires a prior successful read and that read's SHA-256. The existing preview, approval, Git validation, syntax checks, and atomic replacement are reused. `--yes` approves displayed patches automatically. Declining a patch stops the run. There is no shell or test tool in milestone 3, and applied edits remain behaviorally unverified until separately checked.
+
+`--max-calls` limits actual model requests, including failures. Tool execution itself does not make a model request. Thor displays the limit, calls made, tool-result count, applied-edit count, usage when reported, and why the run stopped. At the limit, a final tool result may remain in local history without another model request to deliver it.
+
+Each run saves a redacted local OTLP trace under ignored `.local/traces/`. Model requests, tool calls, matching call IDs, results, and the stop reason are connected by a shared trace ID and parent spans. With `RESPAN_API_KEY` configured, the same trace is exported to Respan. Open Respan's Logs view and locate the printed trace ID; Test keys may require selecting the Test or All environments filter.
+
+Use `--no-respan` to keep a local trace without uploading it. An export failure preserves the local trace and any applied file changes, but returns a nonzero status. Export acceptance acknowledges ingestion; check the trace in Respan to verify the dashboard view. Known credentials are redacted before saving and exporting; HTTP authentication headers are never recorded.
+
 ## Apply a saved patch
 
 The base hash identifies the source version the patch was prepared against. Supply that hash rather than a hash of a subsequently changed file:
@@ -166,3 +186,5 @@ Keep API keys in environment variables and out of source control, prompts, logs,
 - [OpenRouter Chat Completions API](https://openrouter.ai/docs/api/reference/overview)
 - [OpenRouter authentication](https://openrouter.ai/docs/api/reference/authentication)
 - [Docker container run](https://docs.docker.com/reference/cli/docker/container/run/)
+- [OpenRouter native tool calling](https://openrouter.ai/docs/guides/features/tool-calling)
+- [Respan OpenTelemetry tracing](https://www.respan.ai/docs/integrations/opentelemetry)

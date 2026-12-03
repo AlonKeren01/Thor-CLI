@@ -7,7 +7,7 @@ from pathlib import Path
 from .errors import ThorError
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
-ALLOWED_SETTINGS = {"OPENROUTER_API_KEY", "OPENROUTER_MODEL"}
+ALLOWED_SETTINGS = {"OPENROUTER_API_KEY", "OPENROUTER_MODEL", "RESPAN_API_KEY"}
 MAX_ENV_BYTES = 64 * 1024
 
 

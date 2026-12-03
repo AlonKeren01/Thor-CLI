@@ -31,6 +31,14 @@ class AttemptUsage:
     model: str | None
 
 
+@dataclass(frozen=True)
+class AssistantTurn:
+    message: dict
+    model: str
+    output_tokens: int | None
+    cost: float | None
+
+
 class OpenRouterClient:
     def __init__(self, api_key: str, model: str, max_tokens: int = 4096, timeout: float = 60):
         if not api_key.strip():
@@ -48,14 +56,78 @@ class OpenRouterClient:
         self.usage: list[AttemptUsage] = []
 
     def complete(self, messages: list[dict[str, str]]) -> Completion:
+        data = self._chat_response(messages)
+        try:
+            if not isinstance(data, dict) or data.get("error"):
+                raise ValueError
+            choice = data["choices"][0]
+            if choice.get("error") or choice.get("finish_reason") != "stop":
+                raise ThorError("Model did not finish a complete file or patch; file unchanged. Check the output-token limit or choose another model.")
+            code = choice["message"]["content"]
+            if not isinstance(code, str) or not code.strip():
+                raise ValueError
+            usage = self.usage[-1]
+            return Completion(self._source(code), data.get("model") or self.model, usage.output_tokens, usage.cost)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            raise ThorError("OpenRouter returned an invalid or empty completion; file unchanged.") from None
+
+    def tool_chat(self, messages: list[dict], tools: list[dict]) -> AssistantTurn:
+        data = self._chat_response(messages, tools)
+        try:
+            choice = data["choices"][0]
+            if data.get("error") or choice.get("error") or choice.get("finish_reason") not in ("stop", "tool_calls"):
+                raise ThorError("Model returned an incomplete or failed tool response; no tools from this response were executed.")
+            message = choice["message"]
+            content = message.get("content")
+            calls = message.get("tool_calls")
+            if calls is None:
+                calls = []
+            if content is not None and not isinstance(content, str):
+                raise ValueError
+            if not isinstance(calls, list) or len(calls) > 8:
+                raise ValueError
+            identifiers = set()
+            normalized = []
+            for call in calls:
+                identifier, function = call["id"], call["function"]
+                if (call.get("type") != "function" or not isinstance(identifier, str)
+                        or not 1 <= len(identifier) <= 256 or not identifier.isprintable()
+                        or identifier in identifiers):
+                    raise ValueError
+                name, arguments = function["name"], function["arguments"]
+                if (not isinstance(name, str) or not 1 <= len(name) <= 64 or not name.isprintable()
+                        or not isinstance(arguments, str) or len(arguments.encode("utf-8")) > 512 * 1024):
+                    raise ValueError
+                identifiers.add(identifier)
+                normalized.append({"id": identifier, "type": "function", "function": {"name": name, "arguments": arguments}})
+            if not normalized and (not content or choice.get("finish_reason") == "tool_calls"):
+                raise ValueError
+            assistant = {"role": "assistant", "content": content}
+            if normalized:
+                assistant["tool_calls"] = normalized
+            # Some reasoning models require these fields to be returned unchanged.
+            if isinstance(message.get("reasoning_details"), list):
+                assistant["reasoning_details"] = message["reasoning_details"]
+            if isinstance(message.get("reasoning"), str):
+                assistant["reasoning"] = message["reasoning"]
+            usage = self.usage[-1]
+            return AssistantTurn(assistant, data.get("model") or self.model, usage.output_tokens, usage.cost)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            raise ThorError("OpenRouter returned invalid native tool calls; no tools from this response were executed.") from None
+
+    def _chat_response(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
         data = None
         try:
-            data = self._request_json(ENDPOINT, {
+            payload = {
                 "model": self.model,
                 "messages": messages,
                 "max_tokens": self.max_tokens,
                 "stream": False,
-            })
+            }
+            if tools is not None:
+                payload.update({"tools": tools, "tool_choice": "auto", "provider": {"require_parameters": True}})
+            data = self._request_json(ENDPOINT, payload)
+            return data
         finally:
             usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
             if not isinstance(usage, dict):
@@ -66,27 +138,6 @@ class OpenRouterClient:
                 cost if type(cost) in (int, float) else None,
                 data.get("model") if isinstance(data, dict) else None,
             ))
-        try:
-            if not isinstance(data, dict) or data.get("error"):
-                raise ValueError
-            choice = data["choices"][0]
-            if choice.get("error") or choice.get("finish_reason") != "stop":
-                raise ThorError("Model did not finish a complete file or patch; file unchanged. Check the output-token limit or choose another model.")
-            code = choice["message"]["content"]
-            if not isinstance(code, str) or not code.strip():
-                raise ValueError
-            code = self._source(code)
-            usage = data.get("usage") or {}
-            tokens = usage.get("completion_tokens")
-            cost = usage.get("cost")
-            return Completion(
-                code=code,
-                model=data.get("model") or self.model,
-                output_tokens=tokens if type(tokens) is int else None,
-                cost=cost if type(cost) in (int, float) else None,
-            )
-        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-            raise ThorError("OpenRouter returned an invalid or empty completion; file unchanged.") from None
 
     def check_key(self) -> dict:
         """Authenticate with the metadata endpoint; do not request inference."""
