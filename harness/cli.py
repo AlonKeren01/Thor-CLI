@@ -19,6 +19,7 @@ from .runner import IMAGE, run_program
 from .session import Session
 from .tracing import TraceRecorder
 from .workspace import Workspace
+from .unit_tests import TestSuite
 
 
 def positive_int(value: str) -> int:
@@ -36,14 +37,15 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--version", action="version", version=f"Thor CLI {__version__}")
     commands = result.add_subparsers(dest="command", required=True)
     chat = commands.add_parser("chat", help="Generate a Python file or preview a follow-up diff.")
-    agent = commands.add_parser("agent", help="Let the model use native read_file and apply_diff tools.")
+    agent = commands.add_parser("agent", help="Let the model read, patch, and run pinned unittest tests.")
     run = commands.add_parser("run", help="Run the generated file in an isolated Docker container.")
+    test = commands.add_parser("test", help="Run all top-level test_*.py files using unittest in Docker.")
     doctor = commands.add_parser("doctor", help="Check the API key without an inference call or displaying the key.")
     apply = commands.add_parser("apply-patch", help="Preview and validate a saved patch against a known source version.")
     compare = commands.add_parser("compare", help="Compare whole-file and diff edits from identical baseline copies.")
     doctor.add_argument("--timeout", type=positive_int, default=20, help="Key-check timeout in seconds (default: 20).")
     doctor.add_argument("--network", action="store_true", help="Also check proxy presence and the public API without sending the key.")
-    for command in (chat, run, apply, agent):
+    for command in (chat, run, apply, agent, test):
         command.add_argument("--workspace", required=True, help="Existing demo folder, separate from the harness.")
         command.add_argument("--file", default="app.py", help="Top-level Python filename (default: app.py).")
     chat.add_argument("--model", help="OpenRouter model ID; otherwise use OPENROUTER_MODEL from the environment or local .env, or prompt.")
@@ -58,6 +60,7 @@ def parser() -> argparse.ArgumentParser:
     agent.add_argument("--max-calls", type=positive_int, default=5, help="Maximum model requests including failures (default: 5).")
     agent.add_argument("--max-tokens", type=positive_int, default=4096)
     agent.add_argument("--timeout", type=positive_int, default=60, help="API timeout in seconds.")
+    agent.add_argument("--test-timeout", type=positive_int, default=20, help="Full-suite test timeout in seconds (default: 20).")
     agent.add_argument("--yes", action="store_true", help="Apply tool-requested patches after displaying the preview without confirmation.")
     agent.add_argument("--trace-dir", type=Path, default=Path(__file__).resolve().parent.parent / ".local" / "traces")
     agent.add_argument("--no-respan", action="store_true", help="Keep the redacted local trace but do not export it to Respan.")
@@ -77,6 +80,7 @@ def parser() -> argparse.ArgumentParser:
     compare.add_argument("--yes", action="store_true", help="Apply the displayed comparison diff without confirmation.")
     run.add_argument("--timeout", type=positive_int, default=20, help="Program timeout in seconds (default: 20).")
     run.add_argument("arguments", nargs=argparse.REMAINDER, help="Program arguments after --.")
+    test.add_argument("--timeout", type=positive_int, default=20, help="Full-suite test timeout in seconds (default: 20).")
     return result
 
 
@@ -178,18 +182,21 @@ def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
     if respan_key and (not respan_key.isascii() or any(char.isspace() for char in respan_key) or "\x00" in respan_key):
         raise ThorError("RESPAN_API_KEY contains invalid characters; check it locally.")
     tracer = TraceRecorder((client.api_key, respan_key))
-    print(f"Model: {model}; native tools: read_file, apply_diff")
+    print(f"Model: {model}; native tools: read_file, apply_diff, run_tests")
     print(f"Model-call limit: {args.max_calls}; API timeout: {args.timeout}s; max output tokens: {args.max_tokens}")
     print("Patch approval: " + ("automatic after preview (--yes)" if args.yes else "interactive"))
+    print(f"Unit tests: test_*.py; full-suite timeout: {args.test_timeout}s; tests pinned during repair")
 
     def notify(name, identifier, result):
         status = "OK" if result["ok"] else "ERROR"
         print(tracer.redact(f"Tool: {name}; call ID: {identifier}; result: {status}"))
         if not result["ok"]:
             print(tracer.redact(result["error"]))
+        if "tests" in result:
+            print_tests(result["tests"], tracer.redact)
 
     agent = ToolAgent(workspace, client, lambda patch: preview_patch(patch, args.yes),
-                      tracer, args.max_calls, notify)
+                      tracer, args.max_calls, notify, test_timeout=args.test_timeout)
     result = agent.run(args.request)
     if result.final_text:
         print("Model response:")
@@ -197,7 +204,7 @@ def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
     if result.error:
         print(f"Run error: {tracer.redact(result.error)}")
     print(f"Model calls: {result.model_calls}/{args.max_calls}; tool results: {result.tool_calls}; stopped: {result.stop_reason}")
-    print(f"Edits applied: {result.edits_applied}; behavior verification: not run (test tool belongs to milestone 4).")
+    print(f"Edits applied: {result.edits_applied}; unit-test verification: {result.verification}")
     usage = client.usage
     tokens = sum(item.output_tokens for item in usage) if usage and all(item.output_tokens is not None for item in usage) else "unavailable"
     cost = sum(item.cost for item in usage) if usage and all(item.cost is not None for item in usage) else None
@@ -217,6 +224,17 @@ def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
     if result.stop_reason == "interrupted by user":
         return 130
     return 0 if result.stop_reason == "model finished" and not trace_failed else 1
+
+
+def print_tests(report: dict, redact=lambda text: text) -> None:
+    print(f"Test command: {report['command']}")
+    print(f"Discovery: {report['discovery']}; timeout: {report['timeout_seconds']}s; network disabled")
+    if report["output"]:
+        print(redact(report["output"]), end="" if report["output"].endswith("\n") else "\n")
+    print(f"Tests: {report['status']}; ran: {report['tests_run']}; passed: {report['passed']}; failed: {report['failed']}; errors: {report['errors']}; skipped: {report['skipped']}; expected failures: {report['expected_failures']}; unexpected successes: {report['unexpected_successes']}")
+    for problem in report["problems"]:
+        print(redact(f"Failing test: {problem['name']}\n{problem['error']}"))
+    print(f"Test exit status: {report['exit_code']}; " + redact(report["reason"]))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -242,6 +260,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if passed and report.get("same_response_model") is not False else 1
         workspace = Workspace(args.workspace, args.file)
         print(f"Workspace: {workspace.root}; source: {workspace.filename}")
+        if args.command == "test":
+            report = TestSuite(workspace, args.timeout).run()
+            print_tests(report)
+            return 0 if report["status"] == "PASS" else 1
         if args.command == "chat":
             return chat(args, workspace)
         if args.command == "agent":

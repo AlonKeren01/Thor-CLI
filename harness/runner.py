@@ -1,4 +1,4 @@
-"""Run only a copy of the chosen source file in a disposable Docker container."""
+"""Run explicitly staged source and tests in a disposable Docker container."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +24,17 @@ def run_program(workspace: Workspace, arguments: list[str], timeout: int = 20) -
     source = workspace.read()
     if source is None:
         raise ThorError("No source file exists yet. Generate it with chat first.")
+    return run_isolated({workspace.filename: source},
+                        ["python", "-I", "-B", f"/workspace/{workspace.filename}", *arguments], timeout)
+
+
+def run_isolated(files: dict[str, bytes], arguments: list[str], timeout: int,
+                 keep_tail: bool = False) -> RunResult:
+    """Run a fixed argv against explicitly staged files; never invoke a shell."""
+    if timeout < 1:
+        raise ThorError("Execution timeout must be positive.")
+    if any(not name or Path(name).name != name or "/" in name or "\\" in name or ":" in name for name in files):
+        raise ThorError("Staged files must use top-level filenames.")
     docker = shutil.which("docker")
     if docker is None:
         raise ThorError("Docker is required to run generated code. Install and start Docker Desktop.")
@@ -32,9 +43,10 @@ def run_program(workspace: Workspace, arguments: list[str], timeout: int = 20) -
         if "," in folder:
             raise ThorError("Docker staging directory cannot contain a comma. Choose another TEMP directory.")
         Path(folder).chmod(0o755)
-        staged = Path(folder, workspace.filename)
-        staged.write_bytes(source)
-        staged.chmod(0o644)
+        for filename, source in files.items():
+            staged = Path(folder, filename)
+            staged.write_bytes(source)
+            staged.chmod(0o644)
         command = [
             docker, "run", "--rm", "--pull=never", "--name", name,
             "--network=none", "--read-only", "--cap-drop=ALL",
@@ -43,10 +55,10 @@ def run_program(workspace: Workspace, arguments: list[str], timeout: int = 20) -
             "--tmpfs=/tmp:rw,noexec,nosuid,size=16m,mode=1777",
             "--mount", f"type=bind,source={folder},target=/workspace,readonly",
             "--workdir=/workspace", IMAGE,
-            "python", "-I", "-B", f"/workspace/{workspace.filename}", *arguments,
+            *arguments,
         ]
-        # Only the chosen source is staged. No host environment variables or other
-        # workspace files (including .env files) are passed into the container.
+        # Only the explicit files are staged. No host environment variables or
+        # other workspace files (including .env files) enter the container.
         try:
             with tempfile.TemporaryFile() as log:
                 timed_out = False
@@ -63,7 +75,12 @@ def run_program(workspace: Workspace, arguments: list[str], timeout: int = 20) -
                 raw = log.read(64 * 1024 + 1)
                 output = raw[:64 * 1024].decode("utf-8", errors="replace")
                 if len(raw) > 64 * 1024:
-                    output += "\n[Output truncated at 64 KiB]\n"
+                    if keep_tail:
+                        log.seek(-16 * 1024, 2)
+                        tail = log.read().decode("utf-8", errors="replace")
+                        output = raw[:48 * 1024].decode("utf-8", errors="replace") + "\n[Output truncated; last 16 KiB follows]\n" + tail
+                    else:
+                        output += "\n[Output truncated at 64 KiB]\n"
                 return RunResult(output, exit_code, timed_out)
         except (OSError, subprocess.TimeoutExpired):
             raise ThorError("Docker could not run or clean up the container. Check Docker Desktop and remove any remaining thor container.") from None

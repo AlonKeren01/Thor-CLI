@@ -150,7 +150,8 @@ class AgentTests(unittest.TestCase):
         result = self.agent(max_calls=3).run("Print 2.")
         self.assertEqual((result.model_calls, result.edits_applied), (3, 1))
         self.assertEqual(self.workspace.read(), AFTER.encode())
-        self.assertEqual(result.stop_reason, "model finished")
+        self.assertEqual(result.stop_reason, "edit unverified")
+        self.assertEqual(result.verification, "UNVERIFIED")
 
     @patch("harness.openrouter.urlopen")
     def test_tool_failure_is_sent_back_and_can_be_repaired(self, send):

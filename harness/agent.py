@@ -8,15 +8,23 @@ from .openrouter import OpenRouterClient
 from .tools import TOOL_SCHEMAS, ToolDispatcher
 from .tracing import TraceRecorder
 from .workspace import Workspace
+from .unit_tests import TestSuite
 
 AGENT_PROMPT = """You are Thor, a coding agent working in a single demo workspace.
-Use native read_file and apply_diff tool calls. Always read a file before describing
+Use native read_file, apply_diff, and run_tests tool calls. Always read a file before describing
 its actual contents or editing it. Use the selected filename for the initial read,
 then use the exact paths and hashes returned by the tools for patches. Apply
-changes using a correctly counted Git unified diff with context.
+changes using a correctly counted Git unified diff with context, including the
+--- a/filename and +++ b/filename headers before each @@ hunk header.
 Do not return code or a patch as plain text instead of using apply_diff.
-You can access existing top-level Python files only. You cannot run tests or shell
-commands. Preserve requested behavior and never claim that behavior was tested.
+Read the visible test_*.py files to understand the expected behavior. Run run_tests
+before a repair to observe the failure. apply_diff automatically runs the same full
+unittest suite after every applied edit. If tests fail, read the error and repair
+the program, then check the returned rerun result. Never edit or weaken the tests.
+You can access existing top-level Python files only and edit only the selected
+program source. There is no shell tool. A missing, empty, skipped-only, timed-out,
+or broken test run leaves an edit unverified. Report success only when the full
+suite has passed for the current source. If unverified, explain the reason.
 After a tool error, use the error to correct your request within the remaining call
 limit. When finished, briefly describe what you actually did. If asked only to read,
 do not modify any files.
@@ -31,15 +39,17 @@ class AgentResult:
     tool_calls: int
     edits_applied: int
     error: str | None = None
+    verification: str = "NOT RUN"
 
 
 class ToolAgent:
     def __init__(self, workspace: Workspace, client: OpenRouterClient, approve,
-                 tracer: TraceRecorder, max_calls: int = 5, notify=None):
+                 tracer: TraceRecorder, max_calls: int = 5, notify=None, test_timeout: int = 20):
         if max_calls < 1:
             raise ThorError("Model-call limit must be positive.")
         self.workspace, self.client, self.tracer = workspace, client, tracer
-        self.dispatcher = ToolDispatcher(workspace, approve, tracer.known_secrets)
+        self.dispatcher = ToolDispatcher(workspace, approve, tracer.known_secrets,
+                                         TestSuite(workspace, test_timeout, tracer.known_secrets))
         self.max_calls = max_calls
         self.notify = notify or (lambda name, identifier, result: None)
         self.messages = []
@@ -79,6 +89,11 @@ class ToolAgent:
                         if not requested:
                             final = reply.message.get("content") or ""
                             reason = "model finished"
+                            verification = self.dispatcher.verification()
+                            if verification == "FAIL":
+                                reason = "tests failed"
+                            elif verification == "UNVERIFIED" or (self.dispatcher.edits_applied and verification != "PASS"):
+                                reason = "edit unverified"
                             break
                         if any(call["id"] in seen_ids for call in requested):
                             raise ThorError("The model reused a tool-call ID; no calls from this response were executed.")
@@ -96,6 +111,10 @@ class ToolAgent:
                                 result = ({"ok": False, "error": "Skipped after the user declined a patch."} if declined
                                           else self.dispatcher.execute(name, call["function"]["arguments"]))
                                 tool_span.set("traceloop.entity.output", result)
+                                if "tests" in result:
+                                    tool_span.set("thor.tests.status", result["tests"]["status"])
+                                    tool_span.set("thor.tests.passed", result["tests"]["passed"])
+                                    tool_span.set("thor.tests.failed", result["tests"]["failed"])
                                 if not result["ok"]:
                                     tool_span.error(result["error"])
                                 declined = declined or result.get("declined", False)
@@ -114,5 +133,7 @@ class ToolAgent:
             root.set("thor.model_calls", calls)
             root.set("thor.tool_calls", tools)
             root.set("thor.edits_applied", self.dispatcher.edits_applied)
+            root.set("thor.verification", self.dispatcher.verification())
             root.set("traceloop.entity.output", final)
-        return AgentResult(final, reason, calls, tools, self.dispatcher.edits_applied, failure)
+        return AgentResult(final, reason, calls, tools, self.dispatcher.edits_applied, failure,
+                           self.dispatcher.verification())
