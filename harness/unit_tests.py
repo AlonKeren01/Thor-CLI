@@ -6,6 +6,7 @@ import json
 from .errors import ThorError
 from .runner import run_isolated
 from .workspace import Workspace
+from .project import Project
 
 PATTERN = "test_*.py"
 BOOTSTRAP_NAME = "__thor_unittest__.py"
@@ -31,7 +32,7 @@ class Result(unittest.TextTestResult):
         super().addSuccess(test)
 
 suite = unittest.defaultTestLoader.discover("/workspace", pattern="test_*.py")
-result = unittest.TextTestRunner(verbosity=2, resultclass=Result).run(suite)
+result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=Result).run(suite)
 problems = [{"name": str(test), "error": message[-2000:]}
             for test, message in result.failures + result.errors]
 problems += [{"name": str(test), "error": "Unexpected success of an expected-failure test"}
@@ -55,6 +56,7 @@ class TestSuite:
             raise ThorError("Select the program source, not a test or the reserved test runner.")
         self.workspace, self.timeout = workspace, timeout
         self.known_secrets = tuple(value for value in known_secrets if value)
+        self.project = Project(workspace, self.known_secrets)
         self.snapshot = self._read_tests()
 
     def _read_tests(self):
@@ -86,22 +88,31 @@ class TestSuite:
             source = self.workspace.read()
             if source is None:
                 raise ThorError("The program source does not exist; no tests ran.")
-            files = {self.workspace.filename: source, **self.snapshot}
+            files = self.project.snapshot()
+            if files.get(self.workspace.filename) != source:
+                raise ThorError("Selected program source is excluded from the project inventory.")
+            if any(files.get(name) != data for name, data in self.snapshot.items()):
+                raise ThorError("A unit-test file is excluded or changed; no tests ran.")
             if any(secret.encode() in data for secret in self.known_secrets for data in files.values()):
                 raise ThorError("A staged file contains a configured credential; tests were not run.")
-            files[BOOTSTRAP_NAME] = BOOTSTRAP.encode("utf-8")
             report["source_sha256"] = hashlib.sha256(source).hexdigest()
             report["test_sha256"] = {name: hashlib.sha256(data).hexdigest() for name, data in self.snapshot.items()}
+            report["project_sha256"] = Project.hashes(files)
+            files[BOOTSTRAP_NAME] = BOOTSTRAP.encode("utf-8")
             result = run_isolated(files, ["python", "-I", "-B", f"/workspace/{BOOTSTRAP_NAME}"],
                                   self.timeout, keep_tail=True)
             report.update(output=result.output, exit_code=result.exit_code, timed_out=result.timed_out)
-            if self._read_tests() != self.snapshot or self.workspace.read() != source:
+            if self._read_tests() != self.snapshot or Project.hashes(self.project.snapshot()) != report["project_sha256"]:
                 raise ThorError("Program or unit tests changed while tests ran; result is unverified.")
             if result.timed_out:
                 raise ThorError(f"Tests timed out after {self.timeout} seconds.")
             prefix, separator, summary = result.output.rpartition(MARKER)
             try:
-                counts = json.loads(summary.strip()) if separator else None
+                # Docker multiplexes stdout/stderr: trailing stderr may arrive
+                # after the stdout report. Decode the object and keep later log
+                # text instead of rejecting an otherwise complete report.
+                summary = summary.lstrip()
+                counts, report_end = json.JSONDecoder().raw_decode(summary) if separator else (None, 0)
                 fields = ("tests_run", "passed", "failed", "errors", "skipped", "expected_failures", "unexpected_successes")
                 if (not isinstance(counts, dict) or any(type(counts.get(key)) is not int or counts[key] < 0 for key in fields)
                         or not isinstance(counts.get("problems"), list)
@@ -111,7 +122,7 @@ class TestSuite:
             except (ValueError, TypeError):
                 raise ThorError("Test command did not produce a complete unittest report; check Docker and test output.") from None
             report.update({key: counts[key] for key in (*fields, "problems")})
-            report["output"] = prefix.rstrip() + "\n"
+            report["output"] = (prefix.rstrip() + "\n" + summary[report_end:].strip()).rstrip() + "\n"
             if counts["tests_run"] == 0:
                 raise ThorError("No tests ran; the suite is empty or discovery/setup could not complete.")
             if counts["failed"] or counts["errors"] or counts["unexpected_successes"]:

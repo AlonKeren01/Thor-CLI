@@ -69,8 +69,8 @@ class Workspace:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def apply_diff(self, patch: str, expected: bytes) -> None:
+    def apply_diff(self, patch: str, expected: bytes | None, recount: bool = False) -> None:
         if self.read() != expected:
             raise ThorError("Source changed since the model read it; file unchanged by Thor.")
-        candidate = patched_source(self.filename, expected, patch)
+        candidate = patched_source(self.filename, expected, patch, recount=recount)
         self.replace(candidate, expected)

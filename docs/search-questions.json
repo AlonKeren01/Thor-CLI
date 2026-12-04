@@ -1,0 +1,30 @@
+[
+  {
+    "kind": "exact-name",
+    "question": "Where is compute_product implemented?",
+    "answer": "operations.py::compute_product",
+    "grep_query": "def compute_product",
+    "embedding_query": "compute_product implementation"
+  },
+  {
+    "kind": "exact-name",
+    "question": "Where is compute_difference implemented?",
+    "answer": "operations.py::compute_difference",
+    "grep_query": "def compute_difference",
+    "embedding_query": "compute_difference implementation"
+  },
+  {
+    "kind": "plain-English",
+    "question": "Which reusable function adds two numbers?",
+    "answer": "operations.py::compute_result",
+    "grep_query": "sum",
+    "embedding_query": "Add two integer operands and return their sum"
+  },
+  {
+    "kind": "plain-English",
+    "question": "Where does the command line reject an incorrect number of operands?",
+    "answer": "app.py::main",
+    "grep_query": "exactly two integers",
+    "embedding_query": "Validate command line input and reject an incorrect number of operands"
+  }
+]

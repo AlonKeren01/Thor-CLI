@@ -1,0 +1,2 @@
+# Optional step 6 CPU embeddings. Install in the ignored project .venv.
+fastembed==0.9.1

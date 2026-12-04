@@ -8,7 +8,9 @@ The CLI lets a developer select an OpenRouter model, generate a Python file, and
 
 Milestone 1 is preserved at commit `f09e9c1`, milestone 2 at `8358c00`, and milestone 3 at `d3b0cac`. A live Mistral Small run verified file reading, patch-error feedback, the three-call limit, and accepted Respan export. Its malformed patches were rejected and the source stayed unchanged. Dashboard visibility still needs checking in Respan.
 
-Milestone 4 adds a pinned `unittest` suite, the `run_tests` tool, automatic full-suite runs after agent edits, and repair feedback. The calculator's 12 tests pass in Docker. A scripted native-tool repair with real Docker runs verified failure feedback followed by a passing rerun; a live model-driven repair has not yet been verified. Multi-file work, search, and model comparisons belong to later milestones.
+Milestone 4 is preserved at `7d2bb9a`: pinned `unittest` suites, automatic reruns after agent edits, and repair feedback. Milestone 5 adds discovery, line-range reads, literal text search, and edits across top-level Python modules. The calculator separates CLI handling (`app.py`) from arithmetic (`operations.py`), with all 12 original tests unchanged and passing. Six live development attempts applied no edits. Nonempty search results were delivered to later model calls and exported to Respan. Proposal mode lets the model specify exact text replacements and apply a generated unified diff by ID; a scripted five-call division run passed all eighteen tests with real Git/Docker execution. The live proposal retry prepared a valid draft, but later calls omitted a required path and the last request returned HTTP 429. Validation now identifies missing named fields explicitly. A successful live two-file change and dashboard inspection remain pending; local semantic-search work can proceed independently.
+
+Milestone 6 is implemented: local CPU embeddings, a cached code index, an opt-in native search tool, and a four-question comparison with verified line-range refresh. Its implementation and results are described below. Milestone 5's missing live result remains separate.
 
 ## Repository layout
 
@@ -18,11 +20,19 @@ demo/      Calculator program and its visible unittest suite
 tests/     Offline tests for the harness itself
 ```
 
-The demo folder contains `app.py` and `test_app.py`. Agent mode starts with your request, selected source filename, and harness instructions; file content enters model context through explicit read tools or test output. The harness refuses a workspace that contains its own source code.
+The demo folder contains `app.py`, `operations.py`, and `test_app.py`. Agent mode starts with your request and generic harness instructions/tool schemas. No filenames, source files, or repository inventory enter the initial model context. The entry-point setting stays local for Docker execution. Project content enters model context through explicit tools or test output. The harness refuses a workspace that contains its own source code.
 
 ## Setup
 
-Use Python 3.12 or newer. The harness uses only the standard library, so no package installation is needed; `requirements.txt` records this. Install Git for unified-diff validation and Docker Desktop with Linux containers for running generated programs.
+Use Python 3.12 or newer. The core harness uses only the standard library; local embedding search has optional dependencies in `requirements-semantic.txt`. Install Git for unified-diff validation, ripgrep (`rg`) for text search, and Docker Desktop with Linux containers for running generated programs and tests.
+
+Verify local executables without loading credentials or contacting any API:
+
+```powershell
+python -m harness doctor --tools
+```
+
+This checks Git/Docker CLI availability and actually starts `rg --version`. Docker Desktop must also be running for execution. Ripgrep is resolved from PATH, then from `.local/tools/rg.exe` on Windows (`.local/tools/rg` elsewhere). This optional operator-owned binary stays ignored and is not included in a fresh clone; install ripgrep normally or supply that local executable. Agent runs with `--require-search` check ripgrep startup before their first model call, preventing paid retries for a missing search dependency.
 
 Thor automatically loads `OPENROUTER_API_KEY`, the optional `OPENROUTER_MODEL`, and `RESPAN_API_KEY` from `.env` in the repository root. Create your local file from the template if it does not exist:
 
@@ -88,7 +98,7 @@ docker pull python:3.12-slim
 python -m harness run --workspace demo --timeout 20
 ```
 
-The included demo should print `33`. The `run` command passes everything after `--` to the program; for example, append `-- 7 5` to print `12`. It copies only the selected source file into a temporary directory and mounts that copy read-only inside a disposable container. The container has no network access, receives no host environment variables, runs as an unprivileged user, and has resource limits. Thor prints the output and exit status, enforces the displayed timeout, and removes the container. It never falls back to running generated code directly on the host.
+The included demo should print `33`. The `run` command passes everything after `--` to the program; for example, append `-- 7 5` to print `12`. It copies the accessible top-level Python program modules into a temporary directory and mounts them read-only inside a disposable container. Test files are excluded from program runs. The container has no network access, receives no host environment variables, runs as an unprivileged user, and has resource limits. Thor prints the output and exit status, enforces the displayed timeout, and removes the container. It never falls back to running generated code directly on the host.
 
 The calculator also supports multiplication and subtraction:
 
@@ -101,7 +111,7 @@ python -m harness run --workspace demo -- 9 4 --subtract
 
 Omitting the operation flag keeps addition as the default. Supplying both operation flags is rejected with an error.
 
-The program runner supports standard-library programs with command-line arguments; additional data files, packages, and interactive input are not supported. Use the separate `test` command for the full visible unit-test suite.
+The program runner supports standard-library programs split across top-level Python modules, with command-line arguments. Nested packages, additional data files, third-party packages, and interactive input are not supported at this stage. Use the separate `test` command for the full visible unit-test suite.
 
 ## Run unit tests and repair failures
 
@@ -113,7 +123,7 @@ python -m harness test --workspace demo --timeout 20
 
 Thor runs `python -I -B /workspace/__thor_unittest__.py` in Docker. This reporting wrapper uses `unittest` discovery with `test_*.py` and verbose output, equivalent to `python -m unittest discover -s /workspace -p 'test_*.py' -v`. It reports structured counts directly from `unittest`, including passed tests, failures, errors, skips, and unexpected successes. The terminal shows the command, full-suite timeout, failure names and messages, output, exit status, and final verification result.
 
-The suite includes all top-level `test_*.py` files. Only the selected source, these tests, and the reporting wrapper enter the read-only container. Tests run with the same network, secret, resource, and user restrictions as the program runner. A missing or empty suite, skipped-only suite, unavailable command, incomplete report, source/test change during execution, or timeout produces `UNVERIFIED` and a nonzero CLI status.
+The suite includes all top-level `test_*.py` files. The accessible program modules, these tests, and the reporting wrapper enter the read-only container. Tests run with the same network, secret, resource, and user restrictions as the program runner. A missing or empty suite, skipped-only suite, unavailable command, incomplete report, module/test change during execution, or timeout produces `UNVERIFIED` and a nonzero CLI status.
 
 To let the model repair a failing program, select a tool-capable model and run:
 
@@ -121,9 +131,9 @@ To let the model repair a failing program, select a tool-capable model and run:
 python -m harness agent --workspace demo --model provider/model-id --max-calls 5 --test-timeout 20 --request "Run the full tests first. Repair any failures in app.py without changing the tests."
 ```
 
-`run_tests` takes no arguments: the model cannot choose another command, narrow the suite, or change its timeout. The suite is frozen when the agent starts. The model may read the tests, but patches may change only the selected program source. Thor runs the same full suite after every applied agent patch, including a patch made on the last permitted model call. The patch result contains test output, failure details, counts, and exit status so the model can repair the program within its remaining call budget. It does not need to request a separate rerun.
+`run_tests` takes no arguments: the model cannot choose another command, narrow the suite, or change its timeout. The suite is frozen when the agent starts. The model may read the tests, but patches may change only program modules. Thor runs the same full suite after every applied agent patch, including a patch made on the last permitted model call. The patch result contains test output, failure details, counts, and exit status so the model can repair the program within its remaining call budget. It does not need to request a separate rerun.
 
-Passing results apply only to the tested source version and unchanged test suite. Thor reports `FAIL` or `UNVERIFIED` and exits unsuccessfully if the model finishes with unresolved test problems, even if its final text claims success. Reaching the model-call limit remains a separate stop reason. Legacy `chat` and `apply-patch` commands retain their earlier syntax-only workflow; use agent mode for automatic test-driven repair.
+Passing results apply only to the tested versions of every module and the unchanged test suite. Adding, deleting, or changing a helper invalidates the previous verification. Thor reports `FAIL` or `UNVERIFIED` and exits unsuccessfully if the model finishes with unresolved test problems, even if its final text claims success. Reaching the model-call limit remains a separate stop reason. Legacy `chat` and `apply-patch` commands retain their earlier syntax-only workflow; use agent mode for automatic test-driven repair.
 
 ## Let the model use tools
 
@@ -133,13 +143,34 @@ Select a model that supports native tool calls, then run agent mode:
 python -m harness agent --workspace demo --model provider/model-id --max-calls 5 --request "Read app.py and describe its supported arithmetic operations. Do not edit it."
 ```
 
-Only the request, selected filename, instructions, and tool definitions are sent initially. The model requests file contents using `read_file`, proposes edits using `apply_diff`, and runs the fixed suite using `run_tests`. Each result is returned with the matching `tool_call_id`. Tool errors and test failures are returned as structured results so the model can correct its request within the remaining call budget.
+Only the developer request, generic instructions, and tool definitions are sent initially. The harness supplies no filenames, entry-point hint, source copy, or project inventory. The model discovers paths with `list_files`, searches relevant text, then reads the files/ranges it needs. Each result is returned with the matching `tool_call_id`. Tool errors and test failures are returned as structured results so the model can correct its request within the remaining call budget.
 
-File tools accept only top-level Python files within the selected workspace and reject links and paths outside it. A patch requires a prior successful read and that read's SHA-256. The existing preview, approval, Git validation, syntax checks, and atomic replacement are reused. `--yes` approves displayed patches automatically. Declining a patch stops the run. There is no shell tool. After an applied patch, Thor runs the pinned tests and returns their verification status.
+An example request is saved in `docs/requests/integer-division.txt`. It describes a new `--divide` operation in plain English, including rounding negative results down, default operands, zero-division errors, and preservation of existing behavior. It asks for arithmetic and CLI integration without naming either source file. `tests/fixtures/division_suite.py` is the corresponding visible feature suite, intended to be copied into an isolated calculator workspace as `test_division.py` before the run. It tests the arithmetic-layer API as well as command-line behavior, requiring both layers to change. This is a visible specification, not the later hidden acceptance test.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `list_files` | None | Accessible top-level Python filenames |
+| `read_file` | `path` | Full content and SHA-256; missing files return `exists=false` |
+| `read_lines` | `path`, `start_line`, `end_line` | Inclusive 1-based range, numbered lines, and full-file SHA-256 |
+| `search_text` | `query`, optional `case_sensitive` | Literal ripgrep matches with `path`, `line_number`, and matching `line` |
+| `semantic_search` (opt-in) | `query`, optional `top_k` | Local embedding matches with `path`, `start_line`, `end_line`, and cosine score |
+| `make_diff` | `path`, `base_sha256`, `edits` | Generated unified diff and proposal ID; no file changes |
+| `apply_diff` | `path`, `base_sha256`, exactly one of `diff` or `proposal_id` | Previewed/validated edit and automatic full-suite test result |
+| `run_tests` | None | Fixed full-suite output, counts, errors, and exit status |
+
+`read_lines` returns at most 200 lines. Search returns at most 100 hits and marks truncation explicitly. It runs ripgrep with configuration disabled against temporary copies of the permitted files, so rg never traverses the actual workspace. Hidden files, `.env`, secret/credential filenames, directories (including Git data, dependencies, caches and generated output), and links are excluded. Configured API keys, common `sk-` credential strings, and private-key blocks exclude their containing files from agent discovery, reads, search, and test staging. Generated filenames (`generated_*.py`, `*_generated.py`, `*_pb2.py`, `*_pb2_grpc.py`) and common generated/do-not-edit header comments are also excluded. The project limit is 200 files or 2 MiB, with a 128 KiB limit per file. This stage supports top-level Python files; nested folders are not traversed. Empty searches include a hint to shorten the literal query or split alternatives.
+
+File tools accept only top-level Python files within the selected workspace and reject links and paths outside it. An existing-file patch requires a prior successful full or ranged read and that read's SHA-256. To create a module, read its missing path first, then submit a creation diff with `--- /dev/null`, `+++ b/filename.py`, and `base_sha256=null`. The existing preview, approval, Git validation, syntax checks, and atomic replacement are reused. Each patch affects one module; a multi-file change uses separate calls, each followed by the full pinned suite. Intermediate failures remain visible until the remaining changes repair them. Rejected patches return the current source hash, total line count, final numbered lines, and newline state when the file is safe to read. Invalid ranges report the real file length. `--yes` approves displayed patches automatically. Declining a patch stops the run. There is no shell tool or deletion/rename tool.
+
+Native tool patches have a missing final patch newline added before preview, and Git uses `--recount` to infer hunk sizes from the unchanged patch body. This fixes formatting metadata without changing context/removal/addition lines. The raw model arguments and formatting flags remain in traces. Nonmatching context, stale sources, unexpected paths, and invalid Python are still rejected. Historical `chat`, manual `apply-patch`, and milestone 2 comparisons retain strict hunk-count parsing. Failed native patches additionally return an exact EOF append-context template when the current file can be safely read.
+
+Use `agent --require-search` when the task requires a search-driven change. At least one nonempty search result must have been supplied in a previous model request before a patch can execute. A search and patch requested together cannot bypass this rule, and empty search results do not unlock edits. The option defaults off for general tasks that do not require search.
+
+For existing modules, `agent --patch-mode proposal` avoids hand-written hunk/context mistakes. The model calls `make_diff` with one to twelve `{old_text, new_text}` replacements. Each old fragment must match exactly once in the version it read; replacements run in order against a temporary string. Thor checks the candidate's syntax and creates a standard unified diff with `difflib`, including correct context, hunk counts, and newline markers. No file is changed by proposal creation. The model then calls `apply_diff` with the proposal ID and original hash; approval, path/version checks, Git validation, atomic replacement, and pinned tests are unchanged. Proposals are bound to their path/source version and cannot edit tests. Raw diffs are hidden/rejected in proposal mode; default `--patch-mode diff` retains both the original raw-diff route and optional proposals. New-file creation currently uses the raw-diff route.
 
 `--max-calls` limits actual model requests, including failures. Tool execution itself does not make a model request. Thor displays the limit, calls made, tool-result count, applied-edit count, usage when reported, and why the run stopped. At the limit, a final tool result may remain in local history without another model request to deliver it.
 
-Each run saves a redacted local OTLP trace under ignored `.local/traces/`. Model requests, tool calls, matching call IDs, results, and the stop reason are connected by a shared trace ID and parent spans. With `RESPAN_API_KEY` configured, the same trace is exported to Respan. Open Respan's Logs view and locate the printed trace ID; Test keys may require selecting the Test or All environments filter.
+Each run saves a redacted local OTLP trace under ignored `.local/traces/`. Model requests, tool calls, matching call IDs, results, and the stop reason are connected by a shared trace ID and parent spans. A search records its query, hit count and truncation flag. Each hit has a child `search.hit` span with path, line number, matching text, and source hash, so it remains visible independently of long conversation attributes. Following model-call spans record the search call IDs included in their input, linking a result to its delivery back to the model. Long matching lines are explicitly marked as truncated. With `RESPAN_API_KEY` configured, the trace is exported to Respan. Open Respan's Logs view and locate the printed trace ID; Test keys may require selecting the Test or All environments filter.
 
 Use `--no-respan` to keep a local trace without uploading it. An export failure preserves the local trace and any applied file changes, but returns a nonzero status. Export acceptance acknowledges ingestion; check the trace in Respan to verify the dashboard view. Known credentials are redacted before saving and exporting; HTTP authentication headers are never recorded.
 
@@ -173,6 +204,41 @@ The output directory must be new. It contains separate `whole/` and `diff/` work
 
 The table reports edit application, behavior-test results, calls, total output tokens, reported cost, edit time, and total time including isolated checks. Edit time includes all configured retries and patch approval; `--attempts` defaults to one call per mode and supports at most three. Missing measurements are unavailable. A patch that never applies is a failed edit, with tests marked not run. Test startup failures or timeouts are unverified. `--yes` still displays the diff but skips interactive confirmation.
 
+## Local embedding search (milestone 6)
+
+Install the CPU backend in an ignored environment, then explicitly download the model once:
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python.exe -m pip install -r requirements-semantic.txt
+.venv/Scripts/python.exe -m harness index --workspace demo --download-model
+```
+
+The backend is FastEmbed with `BAAI/bge-small-en-v1.5` (384 dimensions, quantized ONNX weights). It runs on the CPU without OpenRouter credit. Weights stay under ignored `.local/models/`; indexes stay under `.local/indexes/`. Normal index/search commands load cached weights with `local_files_only=True`. No embedding API receives the code. Keep using the virtual environment's Python for these commands:
+
+```powershell
+.venv/Scripts/python.exe -m harness index --workspace demo
+.venv/Scripts/python.exe -m harness search-code --workspace demo --query "add two integer operands"
+```
+
+`harness/semantic.py` parses Python without importing it, indexing functions/methods and remaining short code blocks of at most 60 lines. Longer functions split into numbered blocks. The model truncates inputs at its token limit; 60 lines do not guarantee every token fits. Every hit includes a path, inclusive line range and full-file SHA-256 so the agent can call `read_lines`. Scores are cosine similarities, with no relevance threshold. The same project inventory excludes secrets, Git data, dependency directories, links and generated files; visible tests participate in both search methods.
+
+Each search checks current file hashes. Added/edited/deleted files rebuild the block inventory, reusing vectors for unchanged block content and updating current line ranges even when a comment shifts a function. Cache identity includes the embedding library version and model/tokenizer bytes. The JSON cache is written atomically outside the demo folder; invalid caches are rebuilt.
+
+To advertise `semantic_search(query, top_k=3)` to the coding model, add `--semantic-search` to an existing `agent` command and run it with `.venv/Scripts/python.exe`. Setup/indexing errors stop before inference. The tool refreshes automatically, returns at most ten distinct blocks, and appears in the same native tool history and local/Respan trace as other tools. A nonempty result delivered in a previous turn satisfies `--require-search`. Ordinary `agent` runs keep the earlier tool set. Agent inference still uses OpenRouter and its configured call budget.
+
+Compare both search methods without any API calls:
+
+```powershell
+.venv/Scripts/python.exe -m harness compare-search --workspace demo --output .local/search-comparison-01
+```
+
+Use a new output folder for each experiment. `docs/search-questions.json` declares four lookup questions, two with exact code names and two in plain English, their expected answer blocks, and both query forms. Before searching, the command saves these marked answers, current line ranges, source hashes and model identity in `marked-answers.json`. It prints both queries and their first three distinct functions/blocks, each method's hits out of four, and lookup time after indexing. Text hits map to the same AST blocks and are deduplicated; a text query exceeding the 100-line limit invalidates the experiment. Literal results use path/line order; embedding results use cosine order. `report.json` preserves all measurements.
+
+The first real local experiment found **4/4** marked answers with text search and **3/4** with embeddings. For operand validation, embeddings ranked rejection tests above the marked implementation. These are hand-chosen queries on a small calculator, not a general quality comparison. Single warm lookups totaled approximately 245 ms for text and 46 ms for embeddings on this machine. Text timing includes safe staging and ripgrep startup; semantic timing includes query embedding and vector ranking. Setup, model load, index construction and freshness scans are excluded, so these numbers do not establish a general speed advantage.
+
+The command also prepends one comment in a disposable copy, refreshes the existing index, repeats the first semantic query and prints before/after ranges. The measured function moved from lines 12–14 to 13–15 with current hashes; the original demo and tests stayed unchanged. Step 6 is implemented and locally verified; the pending live milestone 5 result remains pending.
+
 ## Test the harness
 
 ```powershell
@@ -196,6 +262,12 @@ python -m unittest discover -s tests -p docker_unittest_smoke.py -v
 ```
 
 The scripted responses exercise the native request/result protocol without making model calls. They are separate from a live model's ability to propose a correct repair.
+
+To verify sibling imports, calculator CLI behavior, and sequential two-module edits with real test reruns:
+
+```powershell
+python -m unittest discover -s tests -p docker_multifile_smoke.py -v
+```
 
 ## Implementation milestones
 
@@ -221,3 +293,5 @@ Keep API keys in environment variables and out of source control, prompts, logs,
 - [OpenRouter native tool calling](https://openrouter.ai/docs/guides/features/tool-calling)
 - [Respan OpenTelemetry tracing](https://www.respan.ai/docs/integrations/opentelemetry)
 - [Python unittest framework](https://docs.python.org/3.12/library/unittest.html)
+- [FastEmbed local embeddings](https://qdrant.tech/documentation/embeddings/fastembed/)
+- [FastEmbed supported models](https://qdrant.github.io/fastembed/examples/Supported_Models/)

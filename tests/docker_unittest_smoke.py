@@ -17,6 +17,7 @@ from harness.openrouter import OpenRouterClient
 from harness.tracing import TraceRecorder
 from harness.unit_tests import TestSuite
 from harness.workspace import Workspace
+from harness.project import Project
 from test_milestone3 import call, response
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,28 +30,29 @@ class DockerUnitTests(unittest.TestCase):
         self.workspace = Workspace(self.folder.name)
 
     def test_current_demo_suite(self):
-        self.workspace.path.write_bytes((ROOT / 'demo/app.py').read_bytes())
-        Path(self.folder.name, 'test_app.py').write_bytes((ROOT / 'demo/test_app.py').read_bytes())
+        for name, data in Project(Workspace(str(ROOT / 'demo'))).snapshot().items():
+            Path(self.folder.name, name).write_bytes(data)
         report = TestSuite(self.workspace).run()
         self.assertEqual(report['status'], 'PASS', report)
         self.assertEqual(report['passed'], 12)
 
     @patch('harness.openrouter.urlopen')
     def test_scripted_native_repair_with_real_failing_and_passing_tests(self, send):
-        fixed = (ROOT / 'demo/app.py').read_bytes()
+        self.workspace.path.write_bytes((ROOT / 'demo/app.py').read_bytes())
+        fixed = (ROOT / 'demo/operations.py').read_bytes()
         broken = fixed.replace(b'return left - right', b'return left + right')
         self.assertNotEqual(broken, fixed)
         tests = (ROOT / 'demo/test_app.py').read_bytes()
-        self.workspace.path.write_bytes(broken)
+        Path(self.folder.name, 'operations.py').write_bytes(broken)
         test_path = Path(self.folder.name, 'test_app.py')
         test_path.write_bytes(tests)
-        diff = ''.join(difflib.unified_diff(broken.decode().splitlines(True), fixed.decode().splitlines(True), fromfile='a/app.py', tofile='b/app.py'))
-        send.side_effect = [response([call('read_file', {'path': 'app.py'}, 'read'), call('run_tests', {}, 'tests-before')]),
-                            response([call('apply_diff', dict(path='app.py', diff=diff, base_sha256=hashlib.sha256(broken).hexdigest()), 'repair')]),
+        diff = ''.join(difflib.unified_diff(broken.decode().splitlines(True), fixed.decode().splitlines(True), fromfile='a/operations.py', tofile='b/operations.py'))
+        send.side_effect = [response([call('read_file', {'path': 'operations.py'}, 'read'), call('run_tests', {}, 'tests-before')]),
+                            response([call('apply_diff', dict(path='operations.py', diff=diff, base_sha256=hashlib.sha256(broken).hexdigest()), 'repair')]),
                             response(content='The full pinned suite passed after the repair.')]
         agent = ToolAgent(self.workspace, OpenRouterClient('fixture-only', 'test/model'), lambda p: True, TraceRecorder(), max_calls=3)
         result = agent.run('Run the tests first, fix subtraction, and keep the tests unchanged.')
-        self.assertEqual(result.verification, 'PASS', result)
+        self.assertEqual(result.verification, 'PASS', agent.dispatcher.last_tests)
         self.assertEqual((result.model_calls, result.edits_applied), (3, 1))
         second = json.loads(send.call_args_list[1].args[0].data)['messages'][-1]
         before = json.loads(second['content'])['tests']
@@ -60,7 +62,7 @@ class DockerUnitTests(unittest.TestCase):
         self.assertEqual((after['passed'], after['failed'], after['exit_code']), (12, 0, 0))
         self.assertEqual(before['test_sha256'], after['test_sha256'])
         self.assertEqual(test_path.read_bytes(), tests)
-        self.assertEqual(self.workspace.read(), fixed)
+        self.assertEqual(Path(self.folder.name, 'operations.py').read_bytes(), fixed)
 
     def test_suite_timeout(self):
         self.workspace.path.write_bytes(b'import time\ntime.sleep(60)\n')
@@ -88,7 +90,7 @@ class Isolation(unittest.TestCase):
     def test_environment(self):
         self.assertNotIn("THOR_UNITTEST_SECRET", os.environ)
         self.assertNotEqual(os.getuid(), 0)
-        self.assertEqual(set(os.listdir("/workspace")), {"app.py", "test_isolation.py", "__thor_unittest__.py"})
+        self.assertEqual(set(os.listdir("/workspace")), {"app.py", "unrelated.py", "test_isolation.py", "__thor_unittest__.py"})
         with self.assertRaises(OSError):
             open("/workspace/test_isolation.py", "w")
         with socket.socket() as connection:

@@ -9,6 +9,7 @@ import uuid
 
 from .errors import ThorError
 from .workspace import Workspace
+from .project import Project
 
 IMAGE = "python:3.12-slim"
 
@@ -24,8 +25,16 @@ def run_program(workspace: Workspace, arguments: list[str], timeout: int = 20) -
     source = workspace.read()
     if source is None:
         raise ThorError("No source file exists yet. Generate it with chat first.")
-    return run_isolated({workspace.filename: source},
-                        ["python", "-I", "-B", f"/workspace/{workspace.filename}", *arguments], timeout)
+    files = {name: data for name, data in Project(workspace).snapshot().items()
+             if not name.startswith("test_")}
+    if files.get(workspace.filename) != source:
+        raise ThorError("Selected source is excluded from the project inventory.")
+    # -I disables implicit workspace imports; explicitly add just the staged
+    # directory so sibling modules work without exposing host Python paths.
+    bootstrap = ("import runpy,sys; sys.path.insert(0, '/workspace'); "
+                 "target=sys.argv.pop(1); sys.argv[0]=target; runpy.run_path(target, run_name='__main__')")
+    return run_isolated(files, ["python", "-I", "-B", "-c", bootstrap,
+                                f"/workspace/{workspace.filename}", *arguments], timeout)
 
 
 def run_isolated(files: dict[str, bytes], arguments: list[str], timeout: int,

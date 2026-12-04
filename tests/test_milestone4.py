@@ -48,13 +48,13 @@ class SuiteFixture(unittest.TestCase):
 
 class SuiteTests(SuiteFixture):
     @patch('harness.unit_tests.run_isolated')
-    def test_stages_only_source_frozen_tests_and_wrapper(self, run):
+    def test_stages_project_modules_frozen_tests_and_wrapper(self, run):
         Path(self.folder.name, '.env').write_text('private=secret')
         Path(self.folder.name, 'unrelated.py').write_text('private=1')
         run.return_value = execution()
         report = self.suite.run()
         files, argv, timeout = run.call_args.args
-        self.assertEqual(set(files), {'app.py', 'test_app.py', BOOTSTRAP_NAME})
+        self.assertEqual(set(files), {'app.py', 'unrelated.py', 'test_app.py', BOOTSTRAP_NAME})
         self.assertEqual(files['test_app.py'], TEST)
         self.assertEqual(argv, ['python', '-I', '-B', '/workspace/' + BOOTSTRAP_NAME])
         self.assertEqual(timeout, 3)
@@ -71,6 +71,13 @@ class SuiteTests(SuiteFixture):
         self.assertIn('test_add', report['problems'][0]['name'])
         self.assertIn('-1 != 5', report['problems'][0]['error'])
         self.assertIn('test output', report['output'])
+
+    @patch('harness.unit_tests.run_isolated')
+    def test_late_docker_stderr_does_not_invalidate_complete_json_report(self, run):
+        run.return_value = RunResult(execution().output + 'late stderr\nOK\n', 0)
+        report = self.suite.run()
+        self.assertEqual(report['status'], 'PASS')
+        self.assertIn('late stderr', report['output'])
 
     @patch('harness.unit_tests.run_isolated')
     def test_no_tests_or_skipped_only_is_unverified(self, run):

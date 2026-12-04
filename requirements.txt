@@ -1,3 +1,5 @@
-# Python 3.12 or newer. The harness uses only the Python standard library.
+# Python 3.12 or newer. Core harness uses only the Python standard library.
+# Optional local embedding search: install requirements-semantic.txt separately.
 # Git is required to validate and apply unified diffs.
-# Docker Desktop (Linux containers) is required only for running generated code.
+# ripgrep (rg) is required for literal project text searches.
+# Docker Desktop (Linux containers) is required for running generated code/tests.

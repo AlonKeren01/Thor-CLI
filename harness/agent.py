@@ -1,28 +1,46 @@
 """An explicitly bounded native OpenRouter tool loop."""
 
 from dataclasses import dataclass
+from copy import deepcopy
 import json
 
 from .errors import ThorError
 from .openrouter import OpenRouterClient
-from .tools import TOOL_SCHEMAS, ToolDispatcher
+from .tools import TOOL_SCHEMAS, SEMANTIC_TOOL_SCHEMA, ToolDispatcher
 from .tracing import TraceRecorder
 from .workspace import Workspace
 from .unit_tests import TestSuite
+from .project import check_ripgrep
 
 AGENT_PROMPT = """You are Thor, a coding agent working in a single demo workspace.
-Use native read_file, apply_diff, and run_tests tool calls. Always read a file before describing
-its actual contents or editing it. Use the selected filename for the initial read,
-then use the exact paths and hashes returned by the tools for patches. Apply
+Use native list_files, read_file, read_lines, search_text, make_diff, apply_diff, and run_tests.
+Discover available modules with list_files and find relevant code using literal
+search_text. Search treats | and other regex characters literally; use separate
+queries for alternatives. If no hits are returned, retry a shorter plain term.
+For a multi-module change, find a nonempty search result and read its context
+before editing. Each text hit includes its path, line_number and matching line. Read
+the relevant range with read_lines (1-based inclusive, at most 200 lines), or use
+read_file for the whole module. Always read a file before describing or editing it.
+Use exact paths and full-file hashes returned by reads for patches. Apply
+existing-file changes by preferably calling make_diff with small exact old_text
+and new_text fragments copied from a read, then apply_diff with its proposal_id.
+Thor constructs the unified diff; do not retype that generated patch. For a raw
+diff instead, apply
 changes using a correctly counted Git unified diff with context, including the
 --- a/filename and +++ b/filename headers before each @@ hunk header.
+Git recounts hunk line counts, but context/removal lines must match the file
+exactly. When appending code, added blank lines start with +, not a space.
 Do not return code or a patch as plain text instead of using apply_diff.
 Read the visible test_*.py files to understand the expected behavior. Run run_tests
 before a repair to observe the failure. apply_diff automatically runs the same full
 unittest suite after every applied edit. If tests fail, read the error and repair
 the program, then check the returned rerun result. Never edit or weaken the tests.
-You can access existing top-level Python files only and edit only the selected
-program source. There is no shell tool. A missing, empty, skipped-only, timed-out,
+You can access top-level Python project modules and tests. You may change several
+modules by separate apply_diff calls. To create a module, first read its missing
+path; use base_sha256=null and --- /dev/null with +++ b/filename in the new-file
+diff. Tests stay unchanged. Intermediate refactor steps may fail tests until the
+other module is updated; continue repairing within the call limit. There is no
+shell tool. A missing, empty, skipped-only, timed-out,
 or broken test run leaves an edit unverified. Report success only when the full
 suite has passed for the current source. If unverified, explain the reason.
 After a tool error, use the error to correct your request within the remaining call
@@ -44,32 +62,69 @@ class AgentResult:
 
 class ToolAgent:
     def __init__(self, workspace: Workspace, client: OpenRouterClient, approve,
-                 tracer: TraceRecorder, max_calls: int = 5, notify=None, test_timeout: int = 20):
+                 tracer: TraceRecorder, max_calls: int = 5, notify=None, test_timeout: int = 20,
+                 require_search: bool = False, patch_mode: str = "diff", semantic_search: bool = False):
         if max_calls < 1:
             raise ThorError("Model-call limit must be positive.")
+        # This dependency cannot be repaired by a workspace-limited model. Stop
+        # before inference rather than spending the call budget retrying it.
+        self.search_executable = check_ripgrep() if require_search else None
         self.workspace, self.client, self.tracer = workspace, client, tracer
         self.dispatcher = ToolDispatcher(workspace, approve, tracer.known_secrets,
                                          TestSuite(workspace, test_timeout, tracer.known_secrets))
+        if semantic_search:
+            from .semantic import FastEmbedder, SemanticIndex
+            self.dispatcher.semantic_index = SemanticIndex(self.dispatcher.project, FastEmbedder())
+            # Stop before paid inference if local setup/indexing fails.
+            self.dispatcher.semantic_index.refresh()
         self.max_calls = max_calls
         self.notify = notify or (lambda name, identifier, result: None)
         self.messages = []
+        self.require_search = require_search
+        if patch_mode not in ("diff", "proposal"):
+            raise ThorError("Patch mode must be diff or proposal.")
+        self.patch_mode = patch_mode
+        self.tool_schemas = deepcopy(TOOL_SCHEMAS)
+        if semantic_search:
+            self.tool_schemas.append(deepcopy(SEMANTIC_TOOL_SCHEMA))
+        if patch_mode == "proposal":
+            apply_schema = next(t["function"] for t in self.tool_schemas if t["function"]["name"] == "apply_diff")
+            apply_schema["parameters"]["properties"].pop("diff")
+            apply_schema["parameters"]["required"].append("proposal_id")
+            apply_schema["description"] = "Apply a make_diff proposal using its path, base_sha256 and proposal_id. Preview, version/Git checks, and pinned tests are enforced."
 
     def run(self, request: str) -> AgentResult:
         if not request.strip() or len(request.encode("utf-8")) > 16384:
             raise ThorError("Provide a nonempty request of at most 16 KiB.")
-        self.messages = [{"role": "system", "content": AGENT_PROMPT + f"\nSelected source filename: {self.workspace.filename}"},
+        # The entry point is a local execution setting, never initial context.
+        # The model discovers filenames and source through its tools.
+        extra = ("\nThis run requires a nonempty search result delivered to you before any edit."
+                 if self.require_search else "")
+        if self.patch_mode == "proposal":
+            extra += "\nThis run requires make_diff proposals for edits. Supply exact replacement fragments to make_diff, then apply_diff with the returned proposal_id. Do not send raw diff text."
+        if self.dispatcher.semantic_index is not None:
+            extra += "\nYou can also call semantic_search for code names or natural-language lookup. It uses local embeddings and returns paths and inclusive line ranges. Read matching code with read_lines. A nonempty semantic result also satisfies the search-before-edit requirement."
+        self.messages = [{"role": "system", "content": AGENT_PROMPT + extra},
                          {"role": "user", "content": request}]
         calls, tools = 0, 0
         seen_ids = set()
+        delivered_search_ids = []
+        positive_search_ids = []
         final, reason, failure = "", "model-call limit reached", None
         with self.tracer.span("thor.agent") as root:
             root.set("traceloop.span.kind", "agent")
             root.set("traceloop.workflow.name", "thor.agent")
             root.set("traceloop.entity.input", request)
             root.set("thor.model_call_limit", self.max_calls)
+            root.set("thor.require_search", self.require_search)
+            root.set("thor.patch_mode", self.patch_mode)
             try:
                 while calls < self.max_calls:
                     calls += 1
+                    # Only results from a previous turn are in this request.
+                    # A search and edit requested together cannot depend on a
+                    # search result that the model has not received yet.
+                    received_positive_ids = list(positive_search_ids)
                     with self.tracer.span("thor.turn", root.id) as turn:
                         turn.set("traceloop.span.kind", "task")
                         turn.set("thor.model_call", calls)
@@ -79,7 +134,9 @@ class ToolAgent:
                             model_span.set("gen_ai.request.model", self.client.model)
                             model_span.set("llm.request.type", "chat")
                             model_span.set("traceloop.entity.input", self.messages)
-                            reply = self.client.tool_chat(self.messages, TOOL_SCHEMAS)
+                            model_span.set("thor.received_search_call_ids", delivered_search_ids)
+                            model_span.set("thor.received_positive_search_call_ids", received_positive_ids)
+                            reply = self.client.tool_chat(self.messages, self.tool_schemas)
                             model_span.set("gen_ai.response.model", reply.model)
                             model_span.set("gen_ai.usage.completion_tokens", reply.output_tokens)
                             model_span.set("thor.reported_cost_usd", reply.cost)
@@ -94,6 +151,8 @@ class ToolAgent:
                                 reason = "tests failed"
                             elif verification == "UNVERIFIED" or (self.dispatcher.edits_applied and verification != "PASS"):
                                 reason = "edit unverified"
+                            elif self.require_search and not received_positive_ids:
+                                reason = "required search not completed"
                             break
                         if any(call["id"] in seen_ids for call in requested):
                             raise ThorError("The model reused a tool-call ID; no calls from this response were executed.")
@@ -108,9 +167,41 @@ class ToolAgent:
                                 tool_span.set("gen_ai.tool.call.id", call["id"])
                                 tool_span.set("thor.model_span_id", model_span.id)
                                 tool_span.set("traceloop.entity.input", call["function"]["arguments"])
-                                result = ({"ok": False, "error": "Skipped after the user declined a patch."} if declined
-                                          else self.dispatcher.execute(name, call["function"]["arguments"]))
+                                if declined:
+                                    result = {"ok": False, "error": "Skipped after the user declined a patch."}
+                                elif name == "apply_diff" and self.require_search and not received_positive_ids:
+                                    result = {"ok": False, "error": "Before editing, call search_text with a short literal query that finds code, then use the returned match in your next model turn. This run requires a nonempty search result delivered to the model."}
+                                else:
+                                    try:
+                                        requested_args = json.loads(call["function"]["arguments"])
+                                    except ValueError:
+                                        requested_args = {}
+                                    if (name == "apply_diff" and self.patch_mode == "proposal"
+                                            and (not isinstance(requested_args, dict) or "proposal_id" not in requested_args or "diff" in requested_args)):
+                                        result = {"ok": False, "error": "Use make_diff with exact old_text/new_text edits first, then apply_diff with its proposal_id. Raw patch text is disabled in this run."}
+                                    else:
+                                        result = self.dispatcher.execute(name, call["function"]["arguments"])
                                 tool_span.set("traceloop.entity.output", result)
+                                if name in ("search_text", "semantic_search") and result["ok"]:
+                                    tool_span.set("thor.search.query", result["query"])
+                                    tool_span.set("thor.search.hit_count", len(result["hits"]))
+                                    tool_span.set("thor.search.truncated", result["truncated"])
+                                    # Each hit gets its own child span so a long
+                                    # tool-history attribute cannot hide it.
+                                    for hit in result["hits"]:
+                                        with self.tracer.span("search.hit", tool_span.id) as hit_span:
+                                            hit_span.set("traceloop.span.kind", "task")
+                                            hit_span.set("gen_ai.tool.call.id", call["id"])
+                                            hit_span.set("thor.search.path", hit["path"])
+                                            hit_span.set("thor.search.line_number", hit.get("line_number", hit.get("start_line")))
+                                            hit_span.set("thor.search.end_line", hit.get("end_line"))
+                                            hit_span.set("thor.search.score", hit.get("score"))
+                                            hit_span.set("thor.search.line", hit.get("line", ""))
+                                            hit_span.set("thor.search.line_truncated", len(hit.get("line", "")) > 16384)
+                                            hit_span.set("thor.search.sha256", hit["sha256"])
+                                    delivered_search_ids.append(call["id"])
+                                    if result["hits"]:
+                                        positive_search_ids.append(call["id"])
                                 if "tests" in result:
                                     tool_span.set("thor.tests.status", result["tests"]["status"])
                                     tool_span.set("thor.tests.passed", result["tests"]["passed"])

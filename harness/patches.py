@@ -10,15 +10,17 @@ import tempfile
 from .errors import ThorError
 
 
-def patched_source(filename: str, original: bytes, patch: str) -> str:
+def patched_source(filename: str, original: bytes | None, patch: str, recount: bool = False) -> str:
     if len(patch.encode("utf-8")) > 512 * 1024:
         raise ThorError("Patch exceeds 512 KiB; file unchanged.")
     lines = patch.splitlines()
-    forbidden = ("old mode ", "new mode ", "new file mode ", "deleted file mode ",
+    forbidden = ("old mode ", "new mode ", "deleted file mode ",
                  "rename from ", "rename to ", "copy from ", "copy to ",
                  "GIT binary patch", "Binary files ")
     if any(line.startswith(forbidden) for line in lines):
         raise ThorError("Only text edits to the selected source file are supported; file unchanged.")
+    if any(line.startswith("new file mode ") and (original is not None or line != "new file mode 100644") for line in lines):
+        raise ThorError("Only ordinary Python file creation is supported; file unchanged.")
     headers = None
     for index, line in enumerate(lines):
         if line.startswith("@@"):
@@ -30,7 +32,11 @@ def patched_source(filename: str, original: bytes, patch: str) -> str:
             except (ValueError, IndexError):
                 raise ThorError("Invalid patch paths; file unchanged.") from None
             break
-    if headers == [f"a/{filename}", f"b/{filename}"]:
+    if original is None and headers == ["/dev/null", f"b/{filename}"]:
+        strip = "-p1"
+    elif original is None:
+        raise ThorError("A new file patch must use --- /dev/null and +++ b/filename.")
+    elif headers == [f"a/{filename}", f"b/{filename}"]:
         strip = "-p1"
     elif headers == [filename, filename]:
         strip = "-p0"
@@ -43,13 +49,14 @@ def patched_source(filename: str, original: bytes, patch: str) -> str:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     with tempfile.TemporaryDirectory(prefix="thor-patch-") as folder:
         target = Path(folder, filename)
-        target.write_bytes(original)
+        if original is not None:
+            target.write_bytes(original)
 
         def run(*options: str) -> bytes:
             try:
                 result = subprocess.run(
                     [git, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
-                     "apply", strip, "--whitespace=nowarn", *options, "-"],
+                     "apply", strip, "--whitespace=nowarn", *(["--recount"] if recount else []), *options, "-"],
                     cwd=folder, input=data, capture_output=True, timeout=10,
                     env=environment, check=False,
                 )
