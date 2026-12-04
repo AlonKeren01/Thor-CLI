@@ -48,6 +48,22 @@ def parser() -> argparse.ArgumentParser:
     index = commands.add_parser("index", help="Build/refresh the local code embedding index; no API calls.")
     search = commands.add_parser("search-code", help="Search local code embeddings and print paths/line ranges.")
     search_compare = commands.add_parser("compare-search", help="Compare four marked text/embedding lookups and verify index refresh.")
+    prepare_models = commands.add_parser("prepare-comparison", help="Prepare two clean Git copies and a withheld acceptance test; zero API calls.")
+    prepare_models.add_argument("--model-a", required=True)
+    prepare_models.add_argument("--model-b", required=True)
+    prepare_models.add_argument("--revision", default="HEAD")
+    prepare_models.add_argument("--output", type=Path, required=True)
+    prepare_models.add_argument("--max-calls", type=positive_int, default=12)
+    prepare_models.add_argument("--max-tokens", type=positive_int, default=2048)
+    prepare_models.add_argument("--timeout", type=positive_int, default=60)
+    prepare_models.add_argument("--test-timeout", type=positive_int, default=20)
+    prepare_models.add_argument("--semantic-search", action="store_true", help="Give both models the same local embedding tool as well as text search.")
+    compare_models = commands.add_parser("compare-models", help="Run one prepared, bounded two-model experiment; paid inference.")
+    compare_models.add_argument("--plan", type=Path, required=True)
+    compare_models.add_argument("--yes", action="store_true", help="Preview and automatically approve workspace patches for both models.")
+    compare_models.add_argument("--export-respan", action="store_true", help="Export both redacted traces using the local Respan key.")
+    inspect = commands.add_parser("inspect-run", help="Summarize a saved local trace without APIs, retries or source changes.")
+    inspect.add_argument("trace", type=Path)
     for command in (index, search, search_compare):
         command.add_argument("--workspace", required=True)
         command.add_argument("--file", default="app.py")
@@ -286,8 +302,45 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     print(f"Thor CLI {__version__}")
     try:
-        if args.command in ("chat", "doctor", "compare", "agent", "index", "search-code", "compare-search") and not (args.command == "doctor" and args.tools):
+        if args.command in ("chat", "doctor", "compare", "agent", "index", "search-code", "compare-search", "compare-models") and not (args.command == "doctor" and args.tools):
             load_local_env()
+        if args.command == "inspect-run":
+            from .inspection import inspect_trace, print_inspection
+            print_inspection(inspect_trace(args.trace))
+            return 0
+        if args.command == "prepare-comparison":
+            from .model_comparison import prepare_comparison
+            plan = prepare_comparison(args.output, [args.model_a, args.model_b], args.revision, args.max_calls,
+                                      args.max_tokens, args.timeout, args.test_timeout, args.semantic_search)
+            print(f"Prepared: {args.output.resolve() / 'plan.json'}; clean revision: {plan['revision']}")
+            print(f"Models: {', '.join(plan['models'])}; call limit: {args.max_calls} each, {2 * args.max_calls} total")
+            print("No API calls or key loading. Acceptance test is withheld outside both model workspaces.")
+            return 0
+        if args.command == "compare-models":
+            from .model_comparison import load_plan, run_comparison, print_model_comparison
+            plan = load_plan(args.plan)
+            print(f"Models: {', '.join(plan['models'])}; call limit: {plan['limits']['max_calls']} each")
+            print("Same revision/request/tools/visible tests. Held-out test evaluated after BOTH runs stop.")
+            api_key = os.environ.get("OPENROUTER_API_KEY", "")
+            respan_key = os.environ.get("RESPAN_API_KEY", "")
+            if args.export_respan and not respan_key:
+                raise ThorError("Set RESPAN_API_KEY locally or omit --export-respan; no model calls made.")
+            def client_factory(model, limits):
+                return OpenRouterClient(api_key, model, limits["max_tokens"], limits["timeout"])
+            def progress(slot, name, identifier, result):
+                print(f"{slot}: {name} ({identifier}): {'OK' if result['ok'] else 'ERROR'}")
+                if not result["ok"]:
+                    print(TraceRecorder((api_key, respan_key)).redact(result["error"]))
+                if "tests" in result:
+                    print_tests(result["tests"], TraceRecorder((api_key, respan_key)).redact)
+            report = run_comparison(args.plan, client_factory, lambda patch: preview_patch(patch, args.yes),
+                                    (api_key, respan_key), (lambda tracer: tracer.export(respan_key)) if args.export_respan else None,
+                                    progress)
+            print_model_comparison(report)
+            print(f"Saved report: {args.plan.resolve().parent / 'report.json'}")
+            if report["status"].startswith("interrupted"):
+                return 130
+            return 0 if report["status"] == "complete" else 1
         if args.command == "doctor":
             return doctor(args)
         if args.command == "compare":

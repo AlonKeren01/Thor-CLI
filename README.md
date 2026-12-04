@@ -8,9 +8,11 @@ The CLI lets a developer select an OpenRouter model, generate a Python file, and
 
 Milestone 1 is preserved at commit `f09e9c1`, milestone 2 at `8358c00`, and milestone 3 at `d3b0cac`. A live Mistral Small run verified file reading, patch-error feedback, the three-call limit, and accepted Respan export. Its malformed patches were rejected and the source stayed unchanged. Dashboard visibility still needs checking in Respan.
 
-Milestone 4 is preserved at `7d2bb9a`: pinned `unittest` suites, automatic reruns after agent edits, and repair feedback. Milestone 5 adds discovery, line-range reads, literal text search, and edits across top-level Python modules. The calculator separates CLI handling (`app.py`) from arithmetic (`operations.py`), with all 12 original tests unchanged and passing. Six live development attempts applied no edits. Nonempty search results were delivered to later model calls and exported to Respan. Proposal mode lets the model specify exact text replacements and apply a generated unified diff by ID; a scripted five-call division run passed all eighteen tests with real Git/Docker execution. The live proposal retry prepared a valid draft, but later calls omitted a required path and the last request returned HTTP 429. Validation now identifies missing named fields explicitly. A successful live two-file change and dashboard inspection remain pending; local semantic-search work can proceed independently.
+Milestone 4 is preserved at `7d2bb9a`: pinned `unittest` suites, automatic reruns after agent edits, and repair feedback. Milestone 5 adds discovery, line-range reads, literal text search, and edits across top-level Python modules. The calculator separates CLI handling (`app.py`) from arithmetic (`operations.py`), with all 12 original tests unchanged and passing. The first six live development attempts applied no edits. Nonempty search results were delivered to later model calls and exported to Respan. Proposal mode lets the model specify exact text replacements and apply a generated unified diff by ID; a scripted five-call division run passed all eighteen tests with real Git/Docker execution. The live proposal retry prepared a valid draft, but later calls omitted a required path and the last request returned HTTP 429. Validation now identifies missing named fields explicitly. The later milestone 7 run applied changes to both source files, but its division behavior still failed. A working live two-file delivery and dashboard inspection remain pending; semantic search was completed independently.
 
 Milestone 6 is implemented: local CPU embeddings, a cached code index, an opt-in native search tool, and a four-question comparison with verified line-range refresh. Its implementation and results are described below. Milestone 5's missing live result remains separate.
+
+Milestone 7 includes the controlled two-model comparison, a withheld acceptance test and an offline run inspector. The live Qwen/Mistral comparison finished with twelve calls per model: both deliveries failed their final visible and acceptance checks. These failures are preserved as valid experiment results. Mistral edited both source modules, but a working live multi-file delivery remains necessary for milestone 5's separate demonstration requirement.
 
 ## Repository layout
 
@@ -239,6 +241,49 @@ The first real local experiment found **4/4** marked answers with text search an
 
 The command also prepends one comment in a disposable copy, refreshes the existing index, repeats the first semantic query and prints before/after ranges. The measured function moved from lines 12–14 to 13–15 with current hashes; the original demo and tests stayed unchanged. Step 6 is implemented and locally verified; the pending live milestone 5 result remains pending.
 
+## Compare model families (milestone 7)
+
+Choose two fixed tool-capable model IDs from different families/publishers. Preparation makes no API request and does not load keys:
+
+```powershell
+python -m harness prepare-comparison --revision 5584772 --model-a qwen/qwen3-coder-next --model-b mistralai/mistral-small-3.2-24b-instruct --max-calls 12 --output .local/model-comparison-01
+```
+
+The command reads the committed calculator, division request and visible test fixture from the selected Git revision. Each model receives its own clean workspace with identical bytes: `app.py`, `operations.py`, `test_app.py` and the division suite as `test_division.py`. Both start with the same English request alone, generic instructions and native schemas. Both use literal search, read tools, exact-edit proposals and pinned unittest repair, with the same call/token/time limits. Optional `--semantic-search` enables the same local embedding tool for both. A model-selection router is rejected; distinct publisher namespaces are required and the caller must select genuinely different families.
+
+The extra test is written in `acceptance/division_acceptance.py`, outside every model workspace. Preparation freezes its hash and copies it to an output `holdout/` directory that tools cannot traverse. It is never included in prompts, searches or visible suites. After BOTH inference loops stop, each saved version is evaluated with that one test in a fresh staging folder, using the same Docker isolation and unittest runner. The test is never added to either saved model workspace. Editing the holdout/request/baseline or harness after preparation invalidates the plan.
+
+Review `plan.json`, then start the paid experiment explicitly:
+
+```powershell
+python -m harness compare-models --plan .local/model-comparison-01/plan.json --yes --export-respan
+```
+
+This sends code, visible test output and tool history to the selected OpenRouter models; `--export-respan` additionally exports redacted traces using the local key. Omit that flag to keep traces local. There are at most twelve requests per model with the example limits, including failed requests, and no automatic model switches or inference retries. A plan that starts cannot be run again; prepare a fresh output directory for any separately budgeted repeat. Ctrl+C stops without starting the other model or revealing the acceptance test. Git history is read as the baseline source, never exposed as a search target.
+
+The command prints a row per model: selected ID, final visible-suite result, held-out result, model calls, agent elapsed time, output tokens and reported cost when complete. Evaluation time is recorded separately. Failures, unavailable models and programs that do not run remain in the table. Missing usage on any request makes the aggregate unavailable. The command succeeds when the experiment finishes, even if neither model passes. Choose another model with `--model-a`/`--model-b` in a new plan if the provider reports unavailability or lacks tool support; the harness preserves the original failure.
+
+`report.json` saves both outcomes, source changes/hashes and trace IDs. Partial reports preserve completed rows after interruption. The implementation's isolated smoke check uses SCRIPTED responses: one fixture delivers two modules and passes eighteen visible tests plus the held-out test; a simulated unavailable model remains FAIL/FAIL. This validates the runner separately from the live results below.
+
+The actual comparison used the same committed baseline, request, seven tools, eighteen visible tests and twelve-call limit for both models. Both stopped at that limit. The extra test ran only after both stopped, with one test per saved version in the same isolated environment:
+
+| Model | Visible tests | Acceptance | Calls | Agent seconds | Output tokens | Reported USD |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `qwen/qwen3-coder-next` | FAIL (13/18 passed) | FAIL | 12 | 32.26 | 1,390 | 0.00948164 |
+| `mistralai/mistral-small-3.2-24b-instruct` | FAIL (14/18 passed) | FAIL | 12 | 54.36 | 1,745 | 0.00489100 |
+
+Total reported cost was **$0.01437264** across all 24 requests, with complete usage available. Qwen applied the arithmetic helper but reached the limit after drafting the CLI change. Mistral applied changes to both modules but left the CLI calling an undefined `compute_division`. Neither saved version is ready to use. Visible tests stayed byte-for-byte unchanged, both search traces were accepted by Respan, and the held-out test was never put into model workspaces or prompts. Dashboard presentation has not been visually checked. The working demo remains unchanged; failed model versions stay separate for inspection.
+
+## Inspect a saved run offline
+
+Repeated failed runs can be inspected without spending more credits:
+
+```powershell
+python -m harness inspect-run PATH_TO_SAVED_TRACE.json
+```
+
+This personal feature summarizes the stop reason, call limit, edits, test verification, search results delivered to later model calls, tool errors and usage. It reads only the saved OTLP JSON; it makes no API calls, loads no `.env`, retries nothing and changes no source. If a request has missing usage, it labels the total unavailable and displays any known subtotal explicitly as partial. Diagnostic suggestions point to argument validation, patch construction or provider rate limits. It does not dump prompts or the full source history.
+
 ## Test the harness
 
 ```powershell
@@ -267,6 +312,12 @@ To verify sibling imports, calculator CLI behavior, and sequential two-module ed
 
 ```powershell
 python -m unittest discover -s tests -p docker_multifile_smoke.py -v
+```
+
+For the controlled comparison and withheld acceptance staging with scripted model replies and real Docker:
+
+```powershell
+python -m unittest discover -s tests -p docker_model_comparison_smoke.py -v
 ```
 
 ## Implementation milestones
