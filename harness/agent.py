@@ -11,9 +11,23 @@ from .tracing import TraceRecorder
 from .workspace import Workspace
 from .unit_tests import TestSuite
 from .project import check_ripgrep
+from .preparation import EDIT_TOOLS, EditPreparation
 
 AGENT_PROMPT = """You are Thor, a coding agent working in a single demo workspace.
 Use native list_files, read_file, read_lines, search_text, make_diff, apply_diff, and run_tests.
+Editing tools are withheld until preparation results have reached you. Before
+proposing or applying any edit: list the files, find a nonempty search result,
+read its context and the relevant source modules, read ALL pinned visible test
+files completely, and run the full baseline tests on the unchanged project.
+read_file or combined read_lines ranges can cover a test file. A completed
+baseline PASS or FAIL is valid; UNVERIFIED, empty or timed-out runs are not.
+Each tool result includes preparation progress and the next required action.
+You may batch independent preparation calls. Once all prerequisites have arrived,
+make_diff and apply_diff become available. Do not call tools not yet advertised.
+Every edit target must have been read in an earlier model turn. After the first
+edit, use the same pinned tests and their repair feedback; do not repeat the
+original preparation for each module. Keep both modules' names/imports consistent
+with the behavior specified in the visible tests.
 Discover available modules with list_files and find relevant code using literal
 search_text. Search treats | and other regex characters literally; use separate
 queries for alternatives. If no hits are returned, retry a shorter plain term.
@@ -80,6 +94,7 @@ class ToolAgent:
         self.max_calls = max_calls
         self.notify = notify or (lambda name, identifier, result: None)
         self.messages = []
+        self.preparation = EditPreparation()
         self.require_search = require_search
         if patch_mode not in ("diff", "proposal"):
             raise ThorError("Patch mode must be diff or proposal.")
@@ -106,6 +121,7 @@ class ToolAgent:
             extra += "\nYou can also call semantic_search for code names or natural-language lookup. It uses local embeddings and returns paths and inclusive line ranges. Read matching code with read_lines. A nonempty semantic result also satisfies the search-before-edit requirement."
         self.messages = [{"role": "system", "content": AGENT_PROMPT + extra},
                          {"role": "user", "content": request}]
+        system_prompt = self.messages[0]["content"]
         calls, tools = 0, 0
         seen_ids = set()
         delivered_search_ids = []
@@ -118,13 +134,25 @@ class ToolAgent:
             root.set("thor.model_call_limit", self.max_calls)
             root.set("thor.require_search", self.require_search)
             root.set("thor.patch_mode", self.patch_mode)
+            root.set("thor.require_edit_preparation", True)
             try:
                 while calls < self.max_calls:
                     calls += 1
+                    self.messages[0]["content"] = (system_prompt +
+                        f"\nThis is model request {calls} of {self.max_calls}. After this response, "
+                        f"{self.max_calls - calls} model requests remain. Batch independent tools when "
+                        "their arguments are already known, and reserve requests to apply proposals "
+                        "and repair any test failures. The harness will stop at the limit.")
                     # Only results from a previous turn are in this request.
                     # A search and edit requested together cannot depend on a
                     # search result that the model has not received yet.
                     received_positive_ids = list(positive_search_ids)
+                    prepared = self.preparation.status(self.dispatcher)
+                    delivered_reads = dict(self.dispatcher.snapshots)
+                    delivered_baseline = (dict(self.preparation.baseline["project_sha256"])
+                                          if prepared["ready"] else None)
+                    available_tools = [tool for tool in self.tool_schemas
+                                       if prepared["ready"] or tool["function"]["name"] not in EDIT_TOOLS]
                     with self.tracer.span("thor.turn", root.id) as turn:
                         turn.set("traceloop.span.kind", "task")
                         turn.set("thor.model_call", calls)
@@ -136,7 +164,10 @@ class ToolAgent:
                             model_span.set("traceloop.entity.input", self.messages)
                             model_span.set("thor.received_search_call_ids", delivered_search_ids)
                             model_span.set("thor.received_positive_search_call_ids", received_positive_ids)
-                            reply = self.client.tool_chat(self.messages, self.tool_schemas)
+                            model_span.set("thor.edit_preparation", prepared)
+                            model_span.set("thor.model_call", calls)
+                            model_span.set("thor.remaining_model_calls", self.max_calls - calls)
+                            reply = self.client.tool_chat(self.messages, available_tools)
                             model_span.set("gen_ai.response.model", reply.model)
                             model_span.set("gen_ai.usage.completion_tokens", reply.output_tokens)
                             model_span.set("thor.reported_cost_usd", reply.cost)
@@ -167,20 +198,34 @@ class ToolAgent:
                                 tool_span.set("gen_ai.tool.call.id", call["id"])
                                 tool_span.set("thor.model_span_id", model_span.id)
                                 tool_span.set("traceloop.entity.input", call["function"]["arguments"])
+                                current_preparation = (self.preparation.status(self.dispatcher)
+                                                       if name in EDIT_TOOLS and prepared["ready"] else prepared)
                                 if declined:
                                     result = {"ok": False, "error": "Skipped after the user declined a patch."}
-                                elif name == "apply_diff" and self.require_search and not received_positive_ids:
-                                    result = {"ok": False, "error": "Before editing, call search_text with a short literal query that finds code, then use the returned match in your next model turn. This run requires a nonempty search result delivered to the model."}
+                                elif name in EDIT_TOOLS and not prepared["ready"]:
+                                    result = {"ok": False, "error": "Before proposing or applying edits, complete preparation in a previous model turn. Missing: " + ", ".join(prepared["missing"]) + ". " + prepared["next"]}
+                                elif name in EDIT_TOOLS and (not current_preparation["ready"] or
+                                        (not self.preparation.started and self.preparation.baseline["project_sha256"] != delivered_baseline)):
+                                    result = {"ok": False, "error": "Project or preparation changed after this model request began. Complete and receive the updated preparation results before editing. " + current_preparation["next"]}
                                 else:
                                     try:
                                         requested_args = json.loads(call["function"]["arguments"])
                                     except ValueError:
                                         requested_args = {}
-                                    if (name == "apply_diff" and self.patch_mode == "proposal"
+                                    if (name in EDIT_TOOLS and isinstance(requested_args, dict)
+                                            and isinstance(requested_args.get("path"), str)
+                                            and (requested_args["path"] not in delivered_reads
+                                                 or requested_args["path"] not in self.dispatcher.snapshots
+                                                 or self.dispatcher.snapshots[requested_args["path"]] != delivered_reads[requested_args["path"]])):
+                                        result = {"ok": False, "error": "Read this target with read_file or read_lines and receive the result before proposing or applying its edit in a later model turn."}
+                                    elif (name == "apply_diff" and self.patch_mode == "proposal"
                                             and (not isinstance(requested_args, dict) or "proposal_id" not in requested_args or "diff" in requested_args)):
                                         result = {"ok": False, "error": "Use make_diff with exact old_text/new_text edits first, then apply_diff with its proposal_id. Raw patch text is disabled in this run."}
                                     else:
                                         result = self.dispatcher.execute(name, call["function"]["arguments"])
+                                self.preparation.observe(name, result)
+                                result["preparation"] = self.preparation.status(self.dispatcher)
+                                tool_span.set("thor.edit_preparation", result["preparation"])
                                 tool_span.set("traceloop.entity.output", result)
                                 if name in ("search_text", "semantic_search") and result["ok"]:
                                     tool_span.set("thor.search.query", result["query"])
@@ -225,6 +270,7 @@ class ToolAgent:
             root.set("thor.tool_calls", tools)
             root.set("thor.edits_applied", self.dispatcher.edits_applied)
             root.set("thor.verification", self.dispatcher.verification())
+            root.set("thor.edit_preparation", self.preparation.status(self.dispatcher))
             root.set("traceloop.entity.output", final)
         return AgentResult(final, reason, calls, tools, self.dispatcher.edits_applied, failure,
                            self.dispatcher.verification())

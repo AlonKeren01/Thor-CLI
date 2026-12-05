@@ -8,11 +8,13 @@ The CLI lets a developer select an OpenRouter model, generate a Python file, and
 
 Milestone 1 is preserved at commit `f09e9c1`, milestone 2 at `8358c00`, and milestone 3 at `d3b0cac`. A live Mistral Small run verified file reading, patch-error feedback, the three-call limit, and accepted Respan export. Its malformed patches were rejected and the source stayed unchanged. Dashboard visibility still needs checking in Respan.
 
-Milestone 4 is preserved at `7d2bb9a`: pinned `unittest` suites, automatic reruns after agent edits, and repair feedback. Milestone 5 adds discovery, line-range reads, literal text search, and edits across top-level Python modules. The calculator separates CLI handling (`app.py`) from arithmetic (`operations.py`), with all 12 original tests unchanged and passing. The first six live development attempts applied no edits. Nonempty search results were delivered to later model calls and exported to Respan. Proposal mode lets the model specify exact text replacements and apply a generated unified diff by ID; a scripted five-call division run passed all eighteen tests with real Git/Docker execution. The live proposal retry prepared a valid draft, but later calls omitted a required path and the last request returned HTTP 429. Validation now identifies missing named fields explicitly. The later milestone 7 run applied changes to both source files, but its division behavior still failed. A working live two-file delivery and dashboard inspection remain pending; semantic search was completed independently.
+Milestone 4 is preserved at `7d2bb9a`: pinned unittest suites, automatic reruns and isolated repair feedback. Milestone 5 now has a successful live two-file delivery. Qwen3 Coder Next used a twenty-request maximum, discovered the calculator through tools, changed `operations.py` and `app.py`, and passed all eighteen unchanged visible tests. Positive, negative, negative-divisor and default division examples passed; division by zero reports a clear error with exit status 2. The verified model-generated files and visible division suite are now in `demo/`; all twelve original tests remain unchanged.
 
-Milestone 6 is implemented: local CPU embeddings, a cached code index, an opt-in native search tool, and a four-question comparison with verified line-range refresh. Its implementation and results are described below. Milestone 5's missing live result remains separate.
+The successful run used 20/20 requests, 1,819 output tokens and $0.02536460 reported cost. It reached its call limit after the program had already passed its tests; the stop reason and verified program result are recorded separately. The nonempty search result was delivered to later model calls before the edits, and Respan accepted the trace export. Dashboard presentation still needs visual inspection. Earlier failed attempts are retained as failures.
 
-Milestone 7 includes the controlled two-model comparison, a withheld acceptance test and an offline run inspector. The live Qwen/Mistral comparison finished with twelve calls per model: both deliveries failed their final visible and acceptance checks. These failures are preserved as valid experiment results. Mistral edited both source modules, but a working live multi-file delivery remains necessary for milestone 5's separate demonstration requirement.
+Milestone 6 is preserved at `5584772`: local CPU embeddings, a cached code index, an opt-in native search tool, and a four-question comparison with verified line-range refresh. Its original measurements remain recorded below.
+
+Milestone 7 is preserved at `8345fc7`: a controlled two-model comparison, withheld acceptance test and offline run inspector. Both twelve-call comparison deliveries failed their visible and acceptance checks. Those results remain unchanged; the later successful twenty-call run is a separate milestone 5 result, not a replacement comparison row.
 
 ## Repository layout
 
@@ -22,7 +24,7 @@ demo/      Calculator program and its visible unittest suite
 tests/     Offline tests for the harness itself
 ```
 
-The demo folder contains `app.py`, `operations.py`, and `test_app.py`. Agent mode starts with your request and generic harness instructions/tool schemas. No filenames, source files, or repository inventory enter the initial model context. The entry-point setting stays local for Docker execution. Project content enters model context through explicit tools or test output. The harness refuses a workspace that contains its own source code.
+The demo folder contains `app.py`, `operations.py`, `test_app.py`, and `test_division.py`. Agent mode starts with your request and generic harness instructions/tool schemas. No filenames, source files, or repository inventory enter the initial model context. The entry-point setting stays local for Docker execution. Project content enters model context through explicit tools or test output. The harness refuses a workspace that contains its own source code.
 
 ## Setup
 
@@ -135,7 +137,7 @@ python -m harness agent --workspace demo --model provider/model-id --max-calls 5
 
 `run_tests` takes no arguments: the model cannot choose another command, narrow the suite, or change its timeout. The suite is frozen when the agent starts. The model may read the tests, but patches may change only program modules. Thor runs the same full suite after every applied agent patch, including a patch made on the last permitted model call. The patch result contains test output, failure details, counts, and exit status so the model can repair the program within its remaining call budget. It does not need to request a separate rerun.
 
-Passing results apply only to the tested versions of every module and the unchanged test suite. Adding, deleting, or changing a helper invalidates the previous verification. Thor reports `FAIL` or `UNVERIFIED` and exits unsuccessfully if the model finishes with unresolved test problems, even if its final text claims success. Reaching the model-call limit remains a separate stop reason. Legacy `chat` and `apply-patch` commands retain their earlier syntax-only workflow; use agent mode for automatic test-driven repair.
+Passing results apply only to the tested versions of every module and the unchanged test suite. Adding, deleting, or changing a helper invalidates the previous verification. Thor reports `FAIL` or `UNVERIFIED` and exits unsuccessfully if the model finishes with unresolved test problems, even if its final text claims success. Reaching the model-call limit remains a separate stop reason. Agent mode returns a nonzero process status for that stop even if the final edited program passed its pinned suite; inspect verification, source changes and known inputs as separate evidence. Legacy `chat` and `apply-patch` commands retain their earlier syntax-only workflow; use agent mode for automatic test-driven repair.
 
 ## Let the model use tools
 
@@ -206,6 +208,23 @@ The output directory must be new. It contains separate `whole/` and `diff/` work
 
 The table reports edit application, behavior-test results, calls, total output tokens, reported cost, edit time, and total time including isolated checks. Edit time includes all configured retries and patch approval; `--attempts` defaults to one call per mode and supports at most three. Missing measurements are unavailable. A patch that never applies is a failed edit, with tests marked not run. Test startup failures or timeouts are unverified. `--yes` still displays the diff but skips interactive confirmation.
 
+## Required preparation before agent edits
+
+Native `agent` runs now enforce preparation before either `make_diff` or `apply_diff`. Initially the model receives only read/discovery/search/test tools. It must:
+
+1. Call `list_files` for the current allowed inventory.
+2. Obtain a nonempty text or semantic search result and read its matching context.
+3. Read the source needed for its change and completely read every pinned visible `test_*.py` file. A full-file read or combined line ranges both count; gaps do not.
+4. Run the unchanged project's full baseline suite. A completed `PASS` or `FAIL` with executed tests counts. Missing Docker, timeouts, empty or skipped-only suites and other `UNVERIFIED` outcomes leave editing locked.
+
+These results must reach the model in an earlier turn before editing tools are advertised. A model that nevertheless requests a hidden edit tool receives a rejection and preparation guidance; no proposal, approval or file change occurs. Each edit target must also have a read result delivered before that edit request. Independent preparation calls can share a model response. Progress and the next required action appear in tool results, the terminal and trace metadata. The initial prompt still contains no project filenames, inventory or source.
+
+The baseline must match current source/test hashes. External source changes before the first edit invalidate affected reads, search context and the baseline; inventory changes require discovery again. Pinned-test changes require a restart with the reviewed suite. After the first approved edit, the original baseline remains recorded, while every patch still uses version checks and automatically reruns the same tests. Preparation is not repeated for each source module. Test files cannot be edited. Read-only requests require no baseline, and manual `chat` / `apply-patch` workflows retain their earlier behavior.
+
+Every native edit now requires useful search. `--require-search` additionally enforces a search result when an agent finishes without editing and checks ripgrep startup before inference. Workspaces without visible tests can be inspected, but a reviewed visible suite must be supplied before native edits unlock.
+
+The preparation gate and numeric call-budget guidance were used in the successful twenty-call division run. Each model request states the total and remaining budget and encourages batching independent tools. The original step 7 comparison results remain unchanged; new controlled comparisons require fresh identical plans and limits.
+
 ## Local embedding search (milestone 6)
 
 Install the CPU backend in an ignored environment, then explicitly download the model once:
@@ -239,7 +258,7 @@ Use a new output folder for each experiment. `docs/search-questions.json` declar
 
 The first real local experiment found **4/4** marked answers with text search and **3/4** with embeddings. For operand validation, embeddings ranked rejection tests above the marked implementation. These are hand-chosen queries on a small calculator, not a general quality comparison. Single warm lookups totaled approximately 245 ms for text and 46 ms for embeddings on this machine. Text timing includes safe staging and ripgrep startup; semantic timing includes query embedding and vector ranking. Setup, model load, index construction and freshness scans are excluded, so these numbers do not establish a general speed advantage.
 
-The command also prepends one comment in a disposable copy, refreshes the existing index, repeats the first semantic query and prints before/after ranges. The measured function moved from lines 12–14 to 13–15 with current hashes; the original demo and tests stayed unchanged. Step 6 is implemented and locally verified; the pending live milestone 5 result remains pending.
+The command also prepends one comment in a disposable copy, refreshes the existing index, repeats the first semantic query and prints before/after ranges. In the original experiment the measured function moved from lines 12–14 to 13–15 with current hashes; the demo and tests stayed unchanged during that experiment. After the later division integration, refreshing the current demo index detected both edited modules and the added visible suite, embedding thirteen changed/new blocks and reusing twenty-two unchanged vectors.
 
 ## Compare model families (milestone 7)
 
@@ -272,7 +291,7 @@ The actual comparison used the same committed baseline, request, seven tools, ei
 | `qwen/qwen3-coder-next` | FAIL (13/18 passed) | FAIL | 12 | 32.26 | 1,390 | 0.00948164 |
 | `mistralai/mistral-small-3.2-24b-instruct` | FAIL (14/18 passed) | FAIL | 12 | 54.36 | 1,745 | 0.00489100 |
 
-Total reported cost was **$0.01437264** across all 24 requests, with complete usage available. Qwen applied the arithmetic helper but reached the limit after drafting the CLI change. Mistral applied changes to both modules but left the CLI calling an undefined `compute_division`. Neither saved version is ready to use. Visible tests stayed byte-for-byte unchanged, both search traces were accepted by Respan, and the held-out test was never put into model workspaces or prompts. Dashboard presentation has not been visually checked. The working demo remains unchanged; failed model versions stay separate for inspection.
+Total reported cost was **$0.01437264** across all 24 requests, with complete usage available. Qwen applied the arithmetic helper but reached the limit after drafting the CLI change. Mistral applied changes to both modules but left the CLI calling an undefined `compute_division`. Neither saved version is ready to use. Visible tests stayed byte-for-byte unchanged, both search traces were accepted by Respan, and the held-out test was never put into model workspaces or prompts. Dashboard presentation has not been visually checked. Failed comparison versions stay separate for inspection. The working demo now uses the later verified twenty-call delivery.
 
 ## Inspect a saved run offline
 

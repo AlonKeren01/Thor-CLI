@@ -17,3 +17,10 @@ def compute_product(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int
 def compute_difference(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:
     """Return the first operand minus the second."""
     return left - right
+
+
+def compute_quotient(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:
+    """Return the integer quotient of the two operands, rounding toward negative infinity."""
+    if right == 0:
+        raise ValueError("division by zero")
+    return left // right

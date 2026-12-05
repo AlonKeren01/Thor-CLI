@@ -33,6 +33,7 @@ class ModelComparisonSmoke(unittest.TestCase):
             send.side_effect = [
                 response([call("list_files", {}, "list"), call("search_text", {"query":"compute_"}, "search"),
                           call("read_file", {"path":"operations.py"}, "ops"), call("read_file", {"path":"app.py"}, "cli"),
+                          call("read_file", {"path":"test_app.py"}, "existing-tests"), call("read_file", {"path":"test_division.py"}, "feature-tests"),
                           call("run_tests", {}, "baseline-tests")]),
                 response([call("make_diff", {"path":"operations.py", "base_sha256":hashes["operations.py"], "edits":ops_edit}, "draft-ops"),
                           call("make_diff", {"path":"app.py", "base_sha256":hashes["app.py"], "edits":app_edits}, "draft-cli")]),

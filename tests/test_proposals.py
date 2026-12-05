@@ -14,7 +14,7 @@ from harness.proposals import replacement_diff
 from harness.tools import TOOL_SCHEMAS, ToolDispatcher
 from harness.tracing import TraceRecorder
 from harness.workspace import Workspace
-from test_milestone3 import call, response
+from test_milestone3 import call, response, preparation_calls, PREPARATION_TEST
 
 
 class ProposalTests(unittest.TestCase):
@@ -119,14 +119,18 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(self.workspace.read(), b'value = 2')
 
     @patch('harness.openrouter.urlopen')
-    def test_proposal_mode_exposes_id_only_and_rejects_raw_patch(self, send):
-        send.side_effect = [response([call('read_file', {'path':'app.py'}, 'r')]),
+    @patch('harness.unit_tests.run_isolated')
+    def test_proposal_mode_exposes_id_only_and_rejects_raw_patch(self, run, send):
+        from test_milestone4 import execution
+        Path(self.folder.name, 'test_app.py').write_bytes(PREPARATION_TEST)
+        run.return_value = execution()
+        send.side_effect = [response(preparation_calls(query='value')),
                             response([call('apply_diff', dict(path='app.py',base_sha256=self.sha,diff='bad'), 'raw')]),
                             response(content='Stopped.')]
         result = ToolAgent(self.workspace, OpenRouterClient('fixture','test/model'), self.approve,
                            TraceRecorder(), max_calls=3, patch_mode='proposal').run('Change the value.')
         self.assertEqual(result.edits_applied, 0)
-        payload = json.loads(send.call_args_list[0].args[0].data)
+        payload = json.loads(send.call_args_list[1].args[0].data)
         schema = next(t['function']['parameters'] for t in payload['tools'] if t['function']['name']=='apply_diff')
         self.assertNotIn('diff', schema['properties'])
         self.assertIn('proposal_id', schema['required'])

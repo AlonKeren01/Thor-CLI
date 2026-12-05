@@ -20,7 +20,7 @@ from harness.tools import ToolDispatcher
 from harness.tracing import TraceRecorder
 from harness.unit_tests import BOOTSTRAP_NAME, MARKER, TestSuite
 from harness.workspace import Workspace
-from test_milestone3 import call, response
+from test_milestone3 import call, response, preparation_calls
 
 SOURCE = b'def add(a, b):\n    return a - b\n'
 FIXED = b'def add(a, b):\n    return a + b\n'
@@ -172,7 +172,7 @@ class RepairTests(SuiteFixture):
     @patch('harness.unit_tests.run_isolated')
     def test_failing_tests_patch_and_automatic_rerun_reach_model(self, run, send):
         run.side_effect = [execution(passed=0, failed=1), execution()]
-        send.side_effect = [response([call('read_file', {'path':'app.py'}, 'read'), call('run_tests', {}, 'before')]),
+        send.side_effect = [response(preparation_calls(query='def add', baseline_id='before')),
                             response([call('apply_diff', dict(path='app.py', diff=DIFF, base_sha256=hashlib.sha256(SOURCE).hexdigest()), 'fix')]),
                             response(content='The full suite passed.')]
         trace = TraceRecorder()
@@ -193,7 +193,7 @@ class RepairTests(SuiteFixture):
     @patch('harness.unit_tests.run_isolated')
     def test_model_claiming_success_after_failed_tests_still_fails(self, run, send):
         run.return_value = execution(passed=0, failed=1)
-        send.side_effect = [response([call('read_file', {'path':'app.py'}, 'r')]),
+        send.side_effect = [response(preparation_calls(query='def add')),
                             response([call('apply_diff', dict(path='app.py', diff=DIFF, base_sha256=hashlib.sha256(SOURCE).hexdigest()), 'p')]),
                             response(content='Everything works!')]
         agent = ToolAgent(self.workspace, OpenRouterClient('test-key', 'test/model'), lambda p: True, TraceRecorder(), max_calls=3)
@@ -205,13 +205,13 @@ class RepairTests(SuiteFixture):
     @patch('harness.unit_tests.run_isolated')
     def test_last_budgeted_patch_still_runs_tests_without_extra_model_call(self, run, send):
         run.return_value = execution()
-        send.return_value = response([call('read_file', {'path':'app.py'}, 'r'),
-                                     call('apply_diff', dict(path='app.py', diff=DIFF, base_sha256=hashlib.sha256(SOURCE).hexdigest()), 'p')])
-        result = ToolAgent(self.workspace, OpenRouterClient('test-key', 'test/model'), lambda p: True, TraceRecorder(), max_calls=1).run('Fix it.')
+        send.side_effect = [response(preparation_calls(query='def add')),
+                            response([call('apply_diff', dict(path='app.py', diff=DIFF, base_sha256=hashlib.sha256(SOURCE).hexdigest()), 'p')])]
+        result = ToolAgent(self.workspace, OpenRouterClient('test-key', 'test/model'), lambda p: True, TraceRecorder(), max_calls=2).run('Fix it.')
         self.assertEqual(result.stop_reason, 'model-call limit reached')
         self.assertEqual(result.verification, 'PASS')
-        self.assertEqual(send.call_count, 1)
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(run.call_count, 2)
 
 
 class TestCliTests(unittest.TestCase):

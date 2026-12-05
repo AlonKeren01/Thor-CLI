@@ -17,7 +17,7 @@ from harness.tools import ToolDispatcher
 from harness.tracing import TraceRecorder
 from harness.unit_tests import TestSuite
 from harness.workspace import Workspace
-from test_milestone3 import call, response
+from test_milestone3 import call, response, preparation_calls, PREPARATION_TEST
 from test_milestone4 import execution
 
 
@@ -108,15 +108,16 @@ class MultiModuleTests(unittest.TestCase):
         self.assertEqual(self.workspace.read(), original)
 
     @patch('harness.openrouter.urlopen')
-    def test_required_search_blocks_same_turn_edit_until_result_is_delivered(self, send):
+    @patch('harness.unit_tests.run_isolated', return_value=execution())
+    def test_required_search_blocks_same_turn_edit_until_result_is_delivered(self, run, send):
+        (self.root / 'test_app.py').write_bytes(PREPARATION_TEST)
         original = (self.root / 'operations.py').read_bytes()
         updated = original.replace(b'value = 1', b'value = 2')
         diff = ''.join(difflib.unified_diff(original.decode().splitlines(True), updated.decode().splitlines(True),
                                             fromfile='a/operations.py', tofile='b/operations.py'))
         arguments = dict(path='operations.py', diff=diff, base_sha256=hashlib.sha256(original).hexdigest())
-        send.side_effect = [response([call('read_file', {'path':'operations.py'}, 'read'),
-                                      call('search_text', {'query':'Exact needle'}, 'search'),
-                                      call('apply_diff', arguments, 'too-soon')]),
+        send.side_effect = [response(preparation_calls(path='operations.py', query='Exact needle')
+                                    + [call('apply_diff', arguments, 'too-soon')]),
                             response([call('apply_diff', arguments, 'after-receipt')]),
                             response(content='Applied the change.')]
         trace = TraceRecorder()

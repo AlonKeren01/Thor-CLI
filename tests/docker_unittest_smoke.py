@@ -18,7 +18,7 @@ from harness.tracing import TraceRecorder
 from harness.unit_tests import TestSuite
 from harness.workspace import Workspace
 from harness.project import Project
-from test_milestone3 import call, response
+from test_milestone3 import call, response, preparation_calls
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,7 +34,7 @@ class DockerUnitTests(unittest.TestCase):
             Path(self.folder.name, name).write_bytes(data)
         report = TestSuite(self.workspace).run()
         self.assertEqual(report['status'], 'PASS', report)
-        self.assertEqual(report['passed'], 12)
+        self.assertEqual(report['passed'], 18)
 
     @patch('harness.openrouter.urlopen')
     def test_scripted_native_repair_with_real_failing_and_passing_tests(self, send):
@@ -47,7 +47,7 @@ class DockerUnitTests(unittest.TestCase):
         test_path = Path(self.folder.name, 'test_app.py')
         test_path.write_bytes(tests)
         diff = ''.join(difflib.unified_diff(broken.decode().splitlines(True), fixed.decode().splitlines(True), fromfile='a/operations.py', tofile='b/operations.py'))
-        send.side_effect = [response([call('read_file', {'path': 'operations.py'}, 'read'), call('run_tests', {}, 'tests-before')]),
+        send.side_effect = [response(preparation_calls(path='operations.py', query='def compute_difference', baseline_id='tests-before')),
                             response([call('apply_diff', dict(path='operations.py', diff=diff, base_sha256=hashlib.sha256(broken).hexdigest()), 'repair')]),
                             response(content='The full pinned suite passed after the repair.')]
         agent = ToolAgent(self.workspace, OpenRouterClient('fixture-only', 'test/model'), lambda p: True, TraceRecorder(), max_calls=3)

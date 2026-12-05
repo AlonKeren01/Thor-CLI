@@ -10,6 +10,7 @@ from operations import (
     RIGHT_OPERAND,
     compute_difference,
     compute_product,
+    compute_quotient,
     compute_result,
 )
 
@@ -28,6 +29,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="subtract the second operand from the first",
     )
+    operation.add_argument(
+        "--divide",
+        action="store_true",
+        help="divide the first operand by the second",
+    )
     parser.add_argument("operands", metavar="N", nargs="*", type=int)
     args = parser.parse_args(argv)
     if len(args.operands) not in (0, 2):
@@ -37,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
         result = compute_product(left, right)
     elif args.subtract:
         result = compute_difference(left, right)
+    elif args.divide:
+        try:
+            result = compute_quotient(left, right)
+        except ValueError as e:
+            parser.error(str(e))
     else:
         result = compute_result(left, right)
     print(result)

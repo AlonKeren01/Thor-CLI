@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.agent import ToolAgent
+from harness.model_comparison import git_bytes
 from harness.openrouter import OpenRouterClient
 from harness.runner import run_program
 from harness.tracing import TraceRecorder
@@ -25,7 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 class MultiFileDockerTests(unittest.TestCase):
     @patch('harness.openrouter.urlopen')
     def test_actual_division_task_via_generated_proposals(self, send):
-        originals = {name:(ROOT/'demo'/name).read_bytes() for name in ('app.py','operations.py','test_app.py')}
+        # Keep the repair fixture at its failing pre-division revision even
+        # after the verified live result is promoted into the current demo.
+        originals = {name:git_bytes(ROOT,'show','5584772:demo/'+name)
+                     for name in ('app.py','operations.py','test_app.py')}
         division_tests = (ROOT/'tests/fixtures/division_suite.py').read_bytes()
         arithmetic = '\n\ndef compute_quotient(left: int = LEFT_OPERAND, right: int = RIGHT_OPERAND) -> int:\n    if right == 0:\n        raise ValueError("division by zero")\n    return left // right\n'
         option_anchor = '    parser.add_argument("operands", metavar="N", nargs="*", type=int)\n'
@@ -84,7 +88,8 @@ class MultiFileDockerTests(unittest.TestCase):
                                                            fromfile='a/' + name, tofile='b/' + name))), name)
                      for name in ('operations.py', 'app.py')]
             send.side_effect = [response([call('read_file', {'path':name}, 'read-' + name) for name in originals]
-                                         + [call('search_text', {'query':'value'}, 'find-code'), call('run_tests', {}, 'baseline')]),
+                                         + [call('list_files', {}, 'list'), call('read_file', {'path':'test_app.py'}, 'spec'),
+                                            call('search_text', {'query':'value'}, 'find-code'), call('run_tests', {}, 'baseline')]),
                                 response(edits), response(content='Both modules updated and the full suite passed.')]
             agent = ToolAgent(Workspace(folder), OpenRouterClient('fixture-only', 'test/model'), lambda p: True, TraceRecorder(), max_calls=3, require_search=True)
             result = agent.run('Print the result label and value expected by the visible tests.')

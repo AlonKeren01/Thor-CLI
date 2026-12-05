@@ -24,10 +24,28 @@ BEFORE = "print(1)\n"
 AFTER = "print(2)\n"
 PATCH = "".join(difflib.unified_diff(BEFORE.splitlines(True), AFTER.splitlines(True), fromfile="a/app.py", tofile="b/app.py"))
 SHA = hashlib.sha256(BEFORE.encode()).hexdigest()
+PREPARATION_TEST = b'''import contextlib
+import io
+import runpy
+import unittest
+class OutputTest(unittest.TestCase):
+    def test_output(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            runpy.run_path("/workspace/app.py")
+        self.assertEqual(output.getvalue(), "2\\n")
+'''
 
 
 def call(name, args, identifier):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def preparation_calls(path="app.py", query="print", baseline_id="baseline"):
+    """One model turn of genuine prerequisite tool calls for protocol fixtures."""
+    return [call("list_files", {}, "inventory"), call("search_text", {"query": query}, "search"),
+            call("read_file", {"path": path}, "r"), call("read_file", {"path": "test_app.py"}, "test-read"),
+            call("run_tests", {}, baseline_id)]
 
 
 def response(calls=None, content=None, **message_fields):
@@ -121,6 +139,7 @@ class AgentTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.workspace = Workspace(self.folder.name)
         self.workspace.path.write_bytes(BEFORE.encode())
+        Path(self.folder.name, "test_app.py").write_bytes(PREPARATION_TEST)
         self.trace = TraceRecorder(("test-key", "respan-fixture"))
 
     def agent(self, max_calls=5, approve=lambda candidate: True):
@@ -143,8 +162,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0].full_url, ENDPOINT)
 
     @patch("harness.openrouter.urlopen")
-    def test_read_patch_and_final_answer_are_three_bounded_calls(self, send):
-        send.side_effect = [response([call("read_file", {"path": "app.py"}, "r")]),
+    @patch("harness.unit_tests.run_isolated")
+    def test_read_patch_and_final_answer_are_three_bounded_calls(self, run, send):
+        from test_milestone4 import execution
+        run.side_effect = [execution(passed=0, failed=1), ThorError("Docker unavailable after baseline")]
+        send.side_effect = [response(preparation_calls()),
                             response([call("apply_diff", {"path": "app.py", "diff": PATCH, "base_sha256": SHA}, "p")]),
                             response(content="Updated the program.")]
         result = self.agent(max_calls=3).run("Print 2.")
@@ -154,8 +176,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result.verification, "UNVERIFIED")
 
     @patch("harness.openrouter.urlopen")
-    def test_tool_failure_is_sent_back_and_can_be_repaired(self, send):
-        send.side_effect = [response([call("read_file", {"path": "app.py"}, "r")]),
+    @patch("harness.unit_tests.run_isolated")
+    def test_tool_failure_is_sent_back_and_can_be_repaired(self, run, send):
+        from test_milestone4 import execution
+        run.side_effect = [execution(passed=0, failed=1), execution()]
+        send.side_effect = [response(preparation_calls()),
                             response([call("apply_diff", {"path": "app.py", "diff": "bad patch", "base_sha256": SHA}, "bad")]),
                             response([call("apply_diff", {"path": "app.py", "diff": PATCH, "base_sha256": SHA}, "good")]),
                             response(content="Updated.")]
@@ -189,8 +214,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.workspace.read(), BEFORE.encode())
 
     @patch("harness.openrouter.urlopen")
-    def test_decline_stops_without_another_model_request(self, send):
-        send.side_effect = [response([call("read_file", {"path": "app.py"}, "r")]), response([call("apply_diff", {"path": "app.py", "diff": PATCH, "base_sha256": SHA}, "p")])]
+    @patch("harness.unit_tests.run_isolated")
+    def test_decline_stops_without_another_model_request(self, run, send):
+        from test_milestone4 import execution
+        run.return_value = execution(passed=0, failed=1)
+        send.side_effect = [response(preparation_calls()), response([call("apply_diff", {"path": "app.py", "diff": PATCH, "base_sha256": SHA}, "p")])]
         result = self.agent(approve=lambda candidate: False).run("Print 2.")
         self.assertEqual(result.stop_reason, "user declined patch")
         self.assertEqual(send.call_count, 2)
