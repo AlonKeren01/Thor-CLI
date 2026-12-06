@@ -26,6 +26,104 @@ tests/     Offline tests for the harness itself
 
 The demo folder contains `app.py`, `operations.py`, `test_app.py`, and `test_division.py`. Agent mode starts with your request and generic harness instructions/tool schemas. No filenames, source files, or repository inventory enter the initial model context. The entry-point setting stays local for Docker execution. Project content enters model context through explicit tools or test output. The harness refuses a workspace that contains its own source code.
 
+## Architecture blueprint
+
+Thor runs the orchestration on the host machine. The selected model proposes actions through OpenRouter; the harness validates and executes those actions. Generated programs and tests run separately in disposable Docker containers.
+
+```mermaid
+flowchart TD
+    Developer[Developer request]
+    Browser["Local browser UI<br/>harness/web/"]
+    UI["Loopback HTTP server<br/>ui.py"]
+    Worker["CLI subprocess<br/>ui_worker.py"]
+    CLI["Command entry point<br/>cli.py"]
+
+    subgraph Host[Host orchestration]
+        Agent["Agent loop and call limits<br/>agent.py"]
+        API["Model API client<br/>openrouter.py"]
+        Tools["Validated tool dispatcher<br/>tools.py"]
+        Prep["Edit prerequisites<br/>preparation.py"]
+        Files["File boundaries and literal search<br/>workspace.py / project.py"]
+        Patch["Proposal and patch validation<br/>proposals.py / patches.py"]
+        Semantic["Optional local embeddings<br/>semantic.py"]
+        Tests["Pinned unittest suite<br/>unit_tests.py"]
+        Runner["Staging and execution wrapper<br/>runner.py"]
+        Trace["Redacted run tracing<br/>tracing.py"]
+    end
+
+    Model[OpenRouter / selected model]
+    Workspace["Selected workspace<br/>for example demo/"]
+    Container["Disposable Docker container<br/>No network or host secrets<br/>Read-only staged files and timeout"]
+    Local["Ignored .local/ artifacts<br/>Traces, UI logs and embedding cache"]
+    Respan[Optional Respan trace export]
+    Inspector["Offline trace inspector<br/>inspection.py"]
+
+    Developer --> Browser --> UI --> Worker --> CLI
+    Developer -->|Terminal| CLI
+    CLI --> Agent
+    Agent <--> API
+    API <-->|Requests and tool-call responses| Model
+    Agent --> Tools
+    Tools --> Prep
+    Tools --> Files
+    Tools --> Patch
+    Tools --> Semantic
+    Files <-->|Allowed reads and search| Workspace
+    Patch -->|Validated source edits| Workspace
+    Semantic -->|Index allowed code| Files
+    Tools --> Tests
+    Tests --> Runner
+    CLI -->|Run program| Runner
+    Runner -->|Stage explicit source and tests| Container
+    Container -->|Output, exit status and test results| Runner
+    Agent --> Trace
+    Trace --> Local
+    Trace --> Respan
+    Semantic --> Local
+    UI -->|Run logs| Local
+    Local --> Inspector
+```
+
+The diagram focuses on native agent mode. The CLI also provides single-file chat, setup checks, indexing, comparisons and offline inspection.
+
+| Component | Responsibility |
+| --- | --- |
+| `harness/cli.py`, `ui.py`, `ui_worker.py`, `web/` | Accept requests and settings through the terminal or local browser; stream output from the existing CLI worker. |
+| `harness/agent.py`, `openrouter.py` | Send the request and tool schemas to one selected model, dispatch returned tool calls, feed results back, and enforce request limits and cooperative cancellation. |
+| `harness/tools.py`, `preparation.py` | Expose discovery, reading, search, patch and test tools. Require discovery, useful search, relevant source/test reads and baseline testing before edits. |
+| `harness/workspace.py`, `project.py` | Restrict access to allowed top-level Python files in the selected workspace; exclude secrets, Git data, dependencies and generated files. Literal search returns paths, line numbers and matching lines. |
+| `harness/proposals.py`, `patches.py` | Build exact-text edit proposals, validate diffs against the source version, check Python syntax and apply approved changes. Tests remain pinned; successful edits trigger test reruns. |
+| `harness/unit_tests.py`, `runner.py` | Stage explicit files, execute unittest or the program in Docker, enforce timeouts and resource limits, and return structured results. Host credentials are never passed into the container. |
+| `harness/semantic.py` | Optionally embed allowed code locally with FastEmbed, cache the index and return scored code ranges for subsequent reads. |
+| `harness/tracing.py`, `inspection.py` | Save redacted traces locally, optionally export them to Respan, and inspect saved errors, verification and spending without inference. |
+| `harness/comparison.py`, `search_comparison.py`, `model_comparison.py` | Run controlled edit, retrieval and model comparisons; model comparisons use separate workspaces and an external acceptance check. |
+
+A coding request starts without filenames or repository contents in the model prompt. The model discovers and reads the workspace through tools, establishes a baseline, then proposes changes. The harness validates each edit and reruns the unchanged tests; those results return to the model for repair until it finishes, is stopped or reaches its call limit. Test verification and the run's stop reason are reported separately.
+
+Configuration is loaded on the host by `harness/config.py` from the local environment and ignored `.env`. The OpenRouter key authenticates model requests; the separate Respan key authenticates optional trace export. The browser receives configuration status, and Docker receives only explicitly staged code and tests.
+
+## Local browser interface
+
+Run the optional UI from the repository root:
+
+```powershell
+.venv/Scripts/python.exe -m harness ui
+```
+
+It opens `http://127.0.0.1:8765` in your browser. Keep the terminal open; Ctrl+C closes the server and requests a cooperative stop for the active job. Use `--no-browser` to open the URL yourself, `--port 8766` if the default port is occupied, or `--workspace PATH` to choose the initial folder. The interface uses only the Python standard library and local HTML/CSS/JavaScript; there is no frontend installation or external CDN.
+
+The run form selects the workspace, entry point, model, request, call/output limits and timeouts. Optional controls enable cached local semantic search and redacted Respan export. Keys are read on the server side from the existing local environment/`.env`; the browser receives configuration status only. Starting the server or opening the page makes no model requests. **Check setup** and **Run tests** also make no model requests; the latter uses the same isolated Docker runner.
+
+The model dropdown offers **Qwen3 Coder Next** and **Mistral Small 3.2**, plus **Another OpenRouter model…** for a custom model ID. The configured `OPENROUTER_MODEL` is selected initially. Presets are shortcuts; provider availability and supported tools still depend on OpenRouter.
+
+To start an agent, explicitly allow validated patches in the selected workspace and press **Start agent**. This is a paid model run that can edit that folder. Diffs, preparation progress, tool calls, test results, usage and trace IDs appear in live output, with a summary and recent runs for the current server session. The backend invokes the existing CLI with a fixed argument list, never browser-provided shell commands. It permits one active job at a time and checks the Docker engine before agent inference. The same file boundaries, edit prerequisites, pinned tests, diff checks and container isolation remain in effect.
+
+An answer without edits or tests is shown as **Answered**, with test verification **Not run**. The UI permits these responses without requiring a code search; every code edit still requires discovery, useful search, source/test reads and baseline testing. Test verification describes an actual test run, rather than rating the model's answer.
+
+**Stop after current operation** prevents later model requests and tools. It waits for the API request or tool already in progress to finish; it does not cancel or refund an in-flight provider request. Traces and output are saved under ignored `.local/ui-runs/`. The browser retains a bounded live-output tail; the local log is capped at 16 MiB per run. Session history is in memory; logs remain available on disk after restarting. A call-limit stop is shown separately from test verification, so a delivered program can still show PASS after reaching its request ceiling.
+
+The server binds only to loopback, serves only its three UI assets and its narrow run API, and checks the local Host/Origin plus a per-session request token. Model and tool output are rendered as text. This is a local interface, not a public deployment endpoint.
+
 ## Setup
 
 Use Python 3.12 or newer. The core harness uses only the standard library; local embedding search has optional dependencies in `requirements-semantic.txt`. Install Git for unified-diff validation, ripgrep (`rg`) for text search, and Docker Desktop with Linux containers for running generated programs and tests.

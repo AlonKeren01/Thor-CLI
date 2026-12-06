@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Thor · Local workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Thor home"><span class="brand-mark">ϟ</span><span>thor<span class="brand-dot">.</span></span></a>
+    <div class="sidebar-label">WORKSPACE</div>
+    <div class="nav-item"><span class="nav-icon">⌘</span> Run console <span class="nav-dot"></span></div>
+    <div class="sidebar-card"><span class="local-dot"></span><strong>On your machine</strong><p>The interface runs locally. Agent requests use your selected OpenRouter model.</p></div>
+    <div class="sidebar-label">LOCAL SETUP</div>
+    <div id="setup-status" class="setup-status"><span>Checking configuration…</span></div>
+    <p class="sidebar-hint">Keys are read from your local <code>.env</code>. They are never sent to this page.</p>
+    <div class="sidebar-bottom"><span id="version">Thor</span><span class="local-address">127.0.0.1</span></div>
+  </aside>
+  <main>
+    <header class="page-header"><div><div class="eyebrow">THOR / LOCAL WORKSPACE</div><h1>Your next change starts here.</h1><p>Describe the task. Follow the tools, patches and tests as they run.</p></div><span id="connection" class="pill"><span class="local-dot"></span> Local session</span></header>
+    <div class="workspace-grid">
+      <section class="panel form-panel" aria-labelledby="new-run-title">
+        <div class="panel-heading"><div><span class="section-number">01</span><h2 id="new-run-title">New run</h2></div><span class="small-label">Native agent</span></div>
+        <form id="run-form">
+          <label for="workspace">Workspace folder</label>
+          <div class="input-action"><input id="workspace" name="workspace" required autocomplete="off" spellcheck="false"><button id="use-demo" type="button" title="Select the included demo" disabled>Use demo</button></div>
+          <p class="field-hint">An existing project folder with source and visible tests.</p>
+          <label for="model-choice">OpenRouter model</label>
+          <select id="model-choice" aria-label="Model selection">
+            <option value="qwen/qwen3-coder-next">Qwen3 Coder Next</option>
+            <option value="mistralai/mistral-small-3.2-24b-instruct">Mistral Small 3.2</option>
+            <option value="custom">Another OpenRouter model…</option>
+          </select>
+          <div id="custom-model" hidden><label for="model">Custom model ID</label><input id="model" name="model" placeholder="provider/model-id" spellcheck="false"></div>
+          <p id="model-id" class="field-hint model-id"></p>
+          <label for="request">What should Thor do?</label>
+          <textarea id="request" name="request" rows="6" maxlength="16384" placeholder="Describe the expected behavior. Thor will discover the files and read the tests before editing." required></textarea>
+          <div class="request-caption"><span>Start with the request. Let Thor find the code.</span><span id="request-count">0 characters</span></div>
+          <div class="field-grid"><div><label for="max-calls">Model-call limit</label><input id="max-calls" type="number" min="1" max="50" value="20" required></div><div><label for="max-tokens">Output tokens / call</label><input id="max-tokens" type="number" min="256" max="8192" value="2048" required></div></div>
+          <details><summary>More options <span>Timeouts & tracing</span></summary><div class="advanced">
+            <div class="field-grid"><div><label for="timeout">API timeout (s)</label><input id="timeout" type="number" min="5" max="300" value="60"></div><div><label for="test-timeout">Test timeout (s)</label><input id="test-timeout" type="number" min="1" max="120" value="20"></div></div>
+            <label for="file">Entry point</label><input id="file" value="app.py" spellcheck="false">
+            <label class="check"><input id="semantic" type="checkbox"><span>Enable cached local semantic search</span></label>
+            <label class="check"><input id="respan" type="checkbox"><span>Export redacted traces to Respan</span></label>
+          </div></details>
+          <label class="check allow-edits"><input id="allow-edits" type="checkbox"><span>Allow Thor to apply validated patches in this workspace.</span></label>
+          <button id="start" class="primary" type="submit" disabled>Start agent <span>↗</span></button>
+          <p class="spending-note">Starting an agent run uses OpenRouter credits. The call limit is a request ceiling, not a dollar cap.</p>
+        </form>
+      </section>
+      <div class="run-column">
+        <section class="metrics" aria-label="Current run summary"><div class="metric"><span>TEST VERIFICATION</span><strong id="metric-tests">Not run</strong></div><div class="metric"><span>MODEL CALLS</span><strong id="metric-calls">—</strong></div><div class="metric"><span>REPORTED COST</span><strong id="metric-cost">—</strong></div></section>
+        <section class="panel output-panel" aria-labelledby="output-title">
+          <div class="panel-heading"><div><span class="section-number">02</span><h2 id="output-title">Live output</h2><span id="run-state" class="state idle">Ready</span></div><button id="copy-output" class="text-button" type="button">Copy output</button></div>
+          <div class="terminal-toolbar"><span id="terminal-label">Awaiting a run</span><span id="elapsed">00:00</span></div>
+          <div class="terminal-shell"><div id="empty-output" class="empty-output"><div class="empty-mark">›_</div><h3>A clear view of every step.</h3><p>File discovery, patch previews, test results and the final trace ID will appear here.</p><div class="empty-steps"><span>Discover</span><span>Read</span><span>Patch</span><span>Test</span></div></div><pre id="output" role="log" aria-live="polite" aria-label="Run output" tabindex="0" hidden></pre></div>
+            <div class="run-footer"><span id="run-detail">No model requests made.</span><button id="stop" class="stop-button" type="button" disabled title="Finish the current API request or tool, then stop">Stop after current operation</button></div>
+        </section>
+        <div id="result-explanation" role="status" class="result-note" hidden></div>
+        <section class="local-actions" aria-label="Local checks"><div><strong>Check locally first</strong><p>These actions use no model credits. Tests run in Docker.</p></div><div class="action-buttons"><button id="check-tools" class="secondary" type="button" disabled>Check setup</button><button id="run-tests" class="secondary" type="button" disabled>Run tests</button></div></section>
+        <div id="message" role="status" class="message" hidden></div>
+        <section id="recent-section" class="recent-section" hidden><div class="recent-heading">THIS SESSION <span>Saved under .local/ui-runs/</span></div><div id="recent-runs"></div></section>
+      </div>
+    </div>
+    <footer class="page-footer">The same Thor harness, now in your browser.<span>Workspace boundaries · Pinned tests · Isolated execution</span></footer>
+  </main>
+</body>
+</html>

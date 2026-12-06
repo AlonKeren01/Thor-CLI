@@ -244,8 +244,11 @@ class PreparationTests(unittest.TestCase):
     def test_model_receives_actual_total_and_remaining_request_budget(self, send):
         send.side_effect=[response([call('read_file',{'path':'app.py'},'read')]),response(content='Read only')]
         trace=TraceRecorder()
-        result=ToolAgent(self.workspace,OpenRouterClient('fixture','test/model'),lambda patch:True,trace,max_calls=2).run('Read the code')
+        requests=[]
+        result=ToolAgent(self.workspace,OpenRouterClient('fixture','test/model'),lambda patch:True,trace,max_calls=2,
+                         on_model_request=lambda current,limit:requests.append((current,limit))).run('Read the code')
         self.assertEqual(result.model_calls,2)
+        self.assertEqual(requests,[(1,2),(2,2)])
         payloads=[json.loads(c.args[0].data) for c in send.call_args_list]
         self.assertIn('request 1 of 2',payloads[0]['messages'][0]['content'])
         self.assertIn('1 model requests remain',payloads[0]['messages'][0]['content'])

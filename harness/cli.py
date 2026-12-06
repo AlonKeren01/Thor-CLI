@@ -64,6 +64,10 @@ def parser() -> argparse.ArgumentParser:
     compare_models.add_argument("--export-respan", action="store_true", help="Export both redacted traces using the local Respan key.")
     inspect = commands.add_parser("inspect-run", help="Summarize a saved local trace without APIs, retries or source changes.")
     inspect.add_argument("trace", type=Path)
+    ui = commands.add_parser("ui", help="Open the local browser interface; no model request on startup.")
+    ui.add_argument("--port", type=positive_int, default=8765)
+    ui.add_argument("--workspace", default=str(Path(__file__).resolve().parent.parent / "demo"))
+    ui.add_argument("--no-browser", action="store_true", help="Print the local URL without opening a browser tab.")
     for command in (index, search, search_compare):
         command.add_argument("--workspace", required=True)
         command.add_argument("--file", default="app.py")
@@ -220,7 +224,7 @@ def chat(args: argparse.Namespace, workspace: Workspace) -> int:
         print(f"Model calls: {session.calls}/{session.max_calls}; stopped: {reason}")
 
 
-def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
+def agent_run(args: argparse.Namespace, workspace: Workspace, cancel_requested=None) -> int:
     model = args.model or os.environ.get("OPENROUTER_MODEL")
     if not model:
         raise ThorError("Select a tool-capable model with --model or OPENROUTER_MODEL.")
@@ -262,7 +266,8 @@ def agent_run(args: argparse.Namespace, workspace: Workspace) -> int:
 
     agent = ToolAgent(workspace, client, lambda patch: preview_patch(patch, args.yes),
                       tracer, args.max_calls, notify, test_timeout=args.test_timeout, require_search=args.require_search,
-                      patch_mode=args.patch_mode, semantic_search=args.semantic_search)
+                      patch_mode=args.patch_mode, semantic_search=args.semantic_search, cancel_requested=cancel_requested,
+                      on_model_request=lambda current, limit: print(f"Model request: {current}/{limit}", flush=True))
     result = agent.run(args.request)
     if result.final_text:
         print("Model response:")
@@ -303,10 +308,13 @@ def print_tests(report: dict, redact=lambda text: text) -> None:
     print(f"Test exit status: {report['exit_code']}; " + redact(report["reason"]))
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, cancel_requested=None) -> int:
     args = parser().parse_args(argv)
     print(f"Thor CLI {__version__}")
     try:
+        if args.command == "ui":
+            from .ui import serve_ui
+            return serve_ui(args.port, args.workspace, not args.no_browser)
         if args.command in ("chat", "doctor", "compare", "agent", "index", "search-code", "compare-search", "compare-models") and not (args.command == "doctor" and args.tools):
             load_local_env()
         if args.command == "inspect-run":
@@ -394,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "chat":
             return chat(args, workspace)
         if args.command == "agent":
-            return agent_run(args, workspace)
+            return agent_run(args, workspace, cancel_requested)
         if args.command == "apply-patch":
             before = workspace.read()
             if before is None or hashlib.sha256(before).hexdigest() != args.base_sha256.lower():

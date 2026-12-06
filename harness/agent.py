@@ -77,7 +77,8 @@ class AgentResult:
 class ToolAgent:
     def __init__(self, workspace: Workspace, client: OpenRouterClient, approve,
                  tracer: TraceRecorder, max_calls: int = 5, notify=None, test_timeout: int = 20,
-                 require_search: bool = False, patch_mode: str = "diff", semantic_search: bool = False):
+                 require_search: bool = False, patch_mode: str = "diff", semantic_search: bool = False,
+                 cancel_requested=None, on_model_request=None):
         if max_calls < 1:
             raise ThorError("Model-call limit must be positive.")
         # This dependency cannot be repaired by a workspace-limited model. Stop
@@ -92,6 +93,8 @@ class ToolAgent:
             # Stop before paid inference if local setup/indexing fails.
             self.dispatcher.semantic_index.refresh()
         self.max_calls = max_calls
+        self.cancel_requested = cancel_requested or (lambda: False)
+        self.on_model_request = on_model_request or (lambda current, limit: None)
         self.notify = notify or (lambda name, identifier, result: None)
         self.messages = []
         self.preparation = EditPreparation()
@@ -137,6 +140,8 @@ class ToolAgent:
             root.set("thor.require_edit_preparation", True)
             try:
                 while calls < self.max_calls:
+                    if self.cancel_requested():
+                        raise KeyboardInterrupt
                     calls += 1
                     self.messages[0]["content"] = (system_prompt +
                         f"\nThis is model request {calls} of {self.max_calls}. After this response, "
@@ -167,12 +172,15 @@ class ToolAgent:
                             model_span.set("thor.edit_preparation", prepared)
                             model_span.set("thor.model_call", calls)
                             model_span.set("thor.remaining_model_calls", self.max_calls - calls)
+                            self.on_model_request(calls, self.max_calls)
                             reply = self.client.tool_chat(self.messages, available_tools)
                             model_span.set("gen_ai.response.model", reply.model)
                             model_span.set("gen_ai.usage.completion_tokens", reply.output_tokens)
                             model_span.set("thor.reported_cost_usd", reply.cost)
                             model_span.set("traceloop.entity.output", reply.message)
                         self.messages.append(reply.message)
+                        if self.cancel_requested():
+                            raise KeyboardInterrupt
                         requested = reply.message.get("tool_calls", [])
                         if not requested:
                             final = reply.message.get("content") or ""
@@ -190,6 +198,8 @@ class ToolAgent:
                         seen_ids.update(call["id"] for call in requested)
                         declined = False
                         for call in requested:
+                            if self.cancel_requested():
+                                raise KeyboardInterrupt
                             tools += 1
                             name = call["function"]["name"]
                             with self.tracer.span(f"tool.{name}", turn.id) as tool_span:
